@@ -25,7 +25,7 @@ class QueueInitUserPooled(QueueInitUser):
         self.load()
 
         if self.reserve_data:
-            for field, value in self.reserve_data.items():
+            for field, value in list(self.reserve_data.items()):
                 setattr(self.user, field, value)
         self.user.commit()
 
@@ -92,4 +92,6 @@ def reserve_queued_user(org, name=None, email=None, pin=None, type=None,
     user_doc.update(reserve_data)
 
     org = organization.Organization(doc=doc['org_doc'])
-    return user.User(org=org, doc=user_doc)
+    usr = user.User(org=org, doc=user_doc)
+    usr.assign_ip_addr()
+    return usr

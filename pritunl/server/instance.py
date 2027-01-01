@@ -13,9 +13,11 @@ from pritunl import event
 from pritunl import messenger
 from pritunl import organization
 from pritunl import iptables
-from pritunl import ipaddress
 from pritunl import plugins
 from pritunl import vxlan
+from pritunl import database
+from pritunl import system
+from pritunl import firewall
 
 import os
 import signal
@@ -26,6 +28,9 @@ import traceback
 import re
 import pymongo
 import datetime
+import pwd
+import grp
+import ipaddress
 
 _instances = {}
 _instances_lock = threading.Lock()
@@ -33,13 +38,20 @@ _instances_lock = threading.Lock()
 class ServerInstance(object):
     def __init__(self, server):
         self.server = server
-        self.id = utils.ObjectId()
+        self.id = database.ObjectId()
         self.interrupt = False
         self.sock_interrupt = False
         self.startup_interrupt = False
         self.clean_exit = False
         self.interface = None
         self.interface_wg = None
+        self.table = None
+        self.tables_active = set()
+        self.tables_via = None
+        self.table_routes = []
+        self.table_throw_routes = []
+        self.table_lock = threading.Lock()
+        self.advertise_args = None
         self.wg_started = False
         self.wg_private_key = None
         self.wg_public_key = None
@@ -47,20 +59,19 @@ class ServerInstance(object):
         self.primary_user = None
         self.process = None
         self.vxlan = None
-        self.iptables = iptables.Iptables()
+        self.iptables = iptables.Iptables(self.id, 'o')
         self.iptables_lock = threading.Lock()
-        self.iptables_wg = iptables.Iptables()
+        self.iptables_wg = iptables.Iptables(self.id, 'w')
         self.tun_nat = False
         self.server_links = []
         self.route_advertisements = set()
-        self._temp_path = utils.get_temp_path()
-        self.ovpn_conf_path = os.path.join(self._temp_path, OVPN_CONF_NAME)
-        self.wg_private_key_path = os.path.join(
-            self._temp_path, WG_PRIVATE_KEY_NAME)
-        self.management_socket_path = os.path.join(
+        self._temp_path = None
+        self.ovpn_conf_path = None
+        self.wg_private_key_path = None
+        self.management_socket_path = utils.filter_path(os.path.join(
             settings.conf.var_run_path,
             MANAGEMENT_SOCKET_NAME % self.id,
-        )
+        ))
 
     @cached_static_property
     def collection(cls):
@@ -82,19 +93,28 @@ class ServerInstance(object):
             return True
         return self.sock_interrupt
 
-    def publish(self, message, transaction=None, extra=None):
+    def publish(self, message, extra=None):
         extra = extra or {}
         extra.update({
             'server_id': self.server.id,
         })
-        messenger.publish('servers', message,
-            extra=extra, transaction=transaction)
+        messenger.publish('servers', message, extra=extra)
 
-    def subscribe(self, cursor_id=None, timeout=None):
-        for msg in messenger.subscribe('servers', cursor_id=cursor_id,
-                timeout=timeout):
-            if msg.get('server_id') == self.server.id:
-                yield msg
+    def subscribe(self, cursor_id=None):
+        while True:
+            if self.interrupt:
+                return
+
+            for msg in messenger.subscribe('servers',
+                    cursor_id=cursor_id, timeout=60):
+                if self.interrupt:
+                    return
+
+                cursor_id = msg['_id']
+                if msg.get('server_id') == self.server.id:
+                    yield msg
+
+            time.sleep(0.1)
 
     def resources_acquire(self):
         if self.interface:
@@ -129,6 +149,7 @@ class ServerInstance(object):
         self.interface = utils.interface_acquire(self.server.adapter_type)
         if self.server.wg:
             self.interface_wg = utils.interface_acquire('wg')
+        self.table = utils.interface_acquire('table')
 
     def resources_release(self):
         interface = self.interface
@@ -139,6 +160,10 @@ class ServerInstance(object):
         if interface_wg:
             utils.interface_release('wg', interface_wg)
             self.interface_wg = None
+        table = self.table
+        if table:
+            utils.interface_release('table', table)
+            self.table = None
 
         _instances_lock.acquire()
         try:
@@ -146,6 +171,176 @@ class ServerInstance(object):
                 _instances.pop(self.server.id)
         finally:
             _instances_lock.release()
+
+    def tables_add(self, vxlan_addr, vxlan_addr6, network):
+        if not self.vxlan:
+            return
+
+        if not settings.vpn.route_tables:
+            if self.tables_active:
+                self.tables_clear()
+            return
+
+        if ':' in network:
+            if not vxlan_addr6 or vxlan_addr6 == self.vxlan.vxlan_addr6:
+                return
+        else:
+            if not vxlan_addr or vxlan_addr == self.vxlan.vxlan_addr:
+                return
+
+        self.table_lock.acquire()
+        try:
+            if not self.tables_active:
+                self._tables_clear()
+
+            if network in self.tables_active and \
+                    self.tables_via == (vxlan_addr, vxlan_addr6):
+                return
+
+            if network not in self.tables_active:
+                if ':' in network:
+                    utils.Process(
+                        ['ip', '-6', 'rule', 'add', 'table', self.table,
+                            'from', network],
+                    ).run(5)
+                else:
+                    utils.Process(
+                        ['ip', 'rule', 'add', 'table', self.table,
+                            'from', network],
+                    ).run(5)
+                self.tables_active.add(network)
+
+            if settings.vpn.route_table_throws:
+                for route in self.table_throw_routes:
+                    if ':' in route:
+                        utils.Process(
+                            ['ip', '-6', 'route', 'replace', 'table',
+                                self.table, 'throw', route],
+                            ignore_states=['File exists'],
+                        ).run(5)
+                    else:
+                        utils.Process(
+                            ['ip', 'route', 'replace', 'table', self.table,
+                                'throw', route],
+                            ignore_states=['File exists'],
+                        ).run(5)
+
+            for route in self.table_routes:
+                if ':' in route:
+                    if not vxlan_addr6:
+                        continue
+                    utils.Process(
+                        ['ip', '-6', 'route', 'replace', 'table', self.table,
+                            route, 'via', vxlan_addr6],
+                        ignore_states=['File exists'],
+                    ).run(5)
+                else:
+                    if not vxlan_addr:
+                        continue
+                    utils.Process(
+                        ['ip', 'route', 'replace', 'table', self.table,
+                            route, 'via', vxlan_addr],
+                        ignore_states=['File exists'],
+                    ).run(5)
+
+            self.tables_via = (vxlan_addr, vxlan_addr6)
+        except:
+            logger.exception('Failed to add table rule', 'server',
+                server_id=self.server.id,
+                instance_id=self.id,
+                vxlan_addr=vxlan_addr,
+                vxlan_addr6=vxlan_addr6,
+                network=network,
+            )
+        finally:
+            self.table_lock.release()
+
+    def tables_del(self, network):
+        self.table_lock.acquire()
+        try:
+            for i in range(3):
+                if ':' in network:
+                    proc = utils.Process(
+                        ['ip', '-6', 'rule', 'del', 'from', network,
+                            'table', self.table],
+                        ignore_states=['No such file'],
+                    )
+                else:
+                    proc = utils.Process(
+                        ['ip', 'rule', 'del', 'from', network,
+                            'table', self.table],
+                        ignore_states=['No such file'],
+                    )
+
+                proc.run(5)
+                if proc.return_code() != 0:
+                    break
+            try:
+                self.tables_active.remove(network)
+            except KeyError:
+                pass
+        finally:
+            self.table_lock.release()
+
+    def _tables_clear(self, networks=None):
+        clear_networks = self.tables_active.copy()
+        clear_networks.add(self.server.network)
+        if self.server.ipv6:
+            clear_networks.add(self.server.network6)
+        if self.server.wg:
+            clear_networks.add(self.server.network_wg)
+            if self.server.ipv6:
+                clear_networks.add(self.server.network6_wg)
+
+        if networks:
+            for network in networks:
+                clear_networks.add(network)
+
+        for network in clear_networks:
+            try:
+                for i in range(3):
+                    if ':' in network:
+                        proc = utils.Process(
+                            ['ip', '-6', 'rule', 'del', 'from', network],
+                            ignore_states=['No such file'],
+                        )
+                    else:
+                        proc = utils.Process(
+                            ['ip', 'rule', 'del', 'from', network],
+                            ignore_states=['No such file'],
+                        )
+
+                    proc.run(5)
+                    if proc.return_code() != 0:
+                        break
+            except:
+                pass
+
+        try:
+            utils.Process(
+                ['ip', 'route', 'flush', 'table', self.table],
+                ignore_states=['does not exist'],
+            ).run(5)
+        except:
+            pass
+
+        try:
+            utils.Process(
+                ['ip', '-6', 'route', 'flush', 'table', self.table],
+                ignore_states=['does not exist'],
+            ).run(5)
+        except:
+            pass
+
+        self.tables_active = set()
+        self.tables_via = None
+
+    def tables_clear(self, networks=None):
+        self.table_lock.acquire()
+        try:
+            self._tables_clear(networks=networks)
+        finally:
+            self.table_lock.release()
 
     def generate_ovpn_conf(self):
         if not self.server.primary_organization or \
@@ -176,23 +371,30 @@ class ServerInstance(object):
 
         push = ''
         routes = []
-        for route in self.server.get_routes(include_default=False):
+        for route in self.server.get_routes(include_default=False,
+                include_dns_routes=self.server.block_outside_dns):
+            network = route['network']
+
             routes.append(route['network'])
             if route['virtual_network'] and not route.get('wg_network'):
                 continue
 
             metric = route.get('metric')
             if metric:
-                metric_def = ' default %s' % metric
+                metric = int(metric)
+                if ':' in network:
+                    metric_def = ' %s %s' % (gateway6, metric)
+                else:
+                    metric_def = ' vpn_gateway %s' % metric
                 metric = ' %s' % metric
             else:
                 metric_def = ''
                 metric = ''
 
-            network = route['network']
             netmap = route.get('nat_netmap')
             if netmap:
                 network = netmap
+            network = str(ipaddress.ip_interface(network))
 
             if route['net_gateway']:
                 if ':' in network:
@@ -216,16 +418,14 @@ class ServerInstance(object):
                     push += 'route %s %s %s%s\n' % (
                         utils.parse_network(network) + (gateway, metric))
 
-        for link_svr in self.server.iter_links(fields=(
-                '_id', 'wg', 'network', 'network_wg', 'local_networks',
-                'network_start', 'network_end', 'organizations', 'routes',
-                'links', 'ipv6', 'replica_count', 'network_mode')):
+        for link_svr in self.server.iter_links():
             if self.server.id < link_svr.id:
-                for route in link_svr.get_routes(include_default=False):
+                for route in link_svr.get_routes(include_default=False,
+                        include_dns_routes=False):
                     network = route['network']
                     metric = route.get('metric')
                     if metric:
-                        metric = ' %s' % metric
+                        metric = ' %s' % int(metric)
                     else:
                         metric = ''
 
@@ -235,6 +435,7 @@ class ServerInstance(object):
                     netmap = route.get('nat_netmap')
                     if netmap:
                         network = netmap
+                    network = str(ipaddress.ip_interface(network))
 
                     if ':' in network:
                         push += 'route-ipv6 %s %s%s\n' % (
@@ -249,7 +450,8 @@ class ServerInstance(object):
             push += 'push "route %s %s"\n' % utils.parse_network(
                 self.vxlan.vxlan_net)
             if self.server.ipv6:
-                push += 'push "route-ipv6 %s"\n' % self.vxlan.vxlan_net6
+                push += 'push "route-ipv6 %s"\n' % ipaddress.ip_interface(
+                    self.vxlan.vxlan_net6)
 
         if self.server.network_mode == BRIDGE:
             host_int_data = self.host_interface_data
@@ -257,17 +459,18 @@ class ServerInstance(object):
             host_netmask = host_int_data['netmask']
 
             server_line = 'server-bridge %s %s %s %s' % (
-                host_address,
-                host_netmask,
-                self.server.network_start,
-                self.server.network_end,
+                ipaddress.ip_address(host_address),
+                ipaddress.ip_address(host_netmask),
+                ipaddress.ip_address(self.server.network_start),
+                ipaddress.ip_address(self.server.network_end),
             )
         else:
             server_line = 'server %s %s' % utils.parse_network(
                 self.server.network)
 
             if self.server.ipv6:
-                server_line += '\nserver-ipv6 ' + self.server.network6
+                server_line += '\nserver-ipv6 %s' % ipaddress.ip_interface(
+                    self.server.network6)
 
         if self.server.protocol == 'tcp':
             if (self.server.ipv6 or settings.vpn.ipv6) and \
@@ -284,32 +487,57 @@ class ServerInstance(object):
         else:
             raise ValueError('Unknown protocol')
 
-        if utils.check_openvpn_ver():
-            server_ciphers = SERVER_CIPHERS
+        ovpn_comp = utils.check_openvpn_ver()
+        if ovpn_comp >= 1:
+            if self.server.ovpn_dco:
+                server_ciphers = SERVER_CIPHERS_DCO
+            else:
+                server_ciphers = SERVER_CIPHERS
             server_conf_template = OVPN_INLINE_SERVER_CONF
         else:
             server_ciphers = SERVER_CIPHERS_OLD
             server_conf_template = OVPN_INLINE_SERVER_CONF_OLD
 
         server_conf = server_conf_template % (
-            self.server.port,
+            int(self.server.port),
             protocol,
-            self.interface,
+            utils.filter_interface(self.interface),
             server_line,
             self.management_socket_path,
-            self.server.max_clients,
-            self.server.ping_interval,
-            self.server.ping_timeout + 20,
-            self.server.ping_interval,
-            self.server.ping_timeout,
+            int(self.server.max_clients),
+            int(self.server.ping_interval),
+            int(self.server.ping_timeout + 20),
             server_ciphers[self.server.cipher],
             HASHES[self.server.hash],
-            4 if self.server.debug else 1,
-            8 if self.server.debug else 3,
+            6 if self.server.debug else 2,
+            10 if self.server.debug else 4,
         )
 
+        unix_user = 'nobody'
+        unix_group = 'nobody'
+        drop_permissions = False
+        if settings.vpn.drop_permissions:
+            try:
+                pwd.getpwnam(unix_user)
+                grp.getgrnam(unix_group)
+                drop_permissions = True
+            except KeyError:
+                try:
+                    unix_user = 'nobody'
+                    unix_group = 'nogroup'
+                    pwd.getpwnam(unix_user)
+                    grp.getgrnam(unix_group)
+                    drop_permissions = True
+                except KeyError:
+                    pass
+
+        if drop_permissions:
+            server_conf += 'user %s\ngroup %s\npersist-key\n' % (
+                unix_user, unix_group)
+
         if self.server.bind_address:
-            server_conf += 'local %s\n' % self.server.bind_address
+            server_conf += 'local %s\n' % ipaddress.ip_address(
+                self.server.bind_address)
 
         if self.server.inter_client:
             server_conf += 'client-to-client\n'
@@ -318,21 +546,38 @@ class ServerInstance(object):
             server_conf += 'duplicate-cn\n'
 
         if self.server.protocol == 'udp':
-            server_conf += 'replay-window 128\n'
+            server_conf += 'replay-window %d\n' % int(
+                settings.vpn.replay_window)
+
+        if settings.vpn.max_routes_per_client:
+            server_conf += 'max-routes-per-client %d\n' % \
+                int(settings.vpn.max_routes_per_client)
+
+        if self.server.tun_mtu:
+            server_conf += 'tun-mtu %d\n' % int(self.server.tun_mtu)
 
         if self.server.mss_fix:
-            server_conf += 'mssfix %s\n' % self.server.mss_fix
+            server_conf += 'mssfix %d\n' % int(self.server.mss_fix)
 
-        # Pritunl v0.10.x did not include comp-lzo in client conf
-        # if lzo_compression is adaptive dont include comp-lzo in server conf
-        if self.server.lzo_compression == ADAPTIVE:
-            pass
-        elif self.server.lzo_compression:
-            server_conf += 'comp-lzo yes\npush "comp-lzo yes"\n'
+        if self.server.fragment:
+            server_conf += 'fragment %d\n' % int(self.server.fragment)
+
+        if self.server.multihome:
+            server_conf += 'multihome\n'
+
+        if settings.vpn.ncp_disable:
+            server_conf += 'ncp-disable\n'
+
+        if settings.vpn.fast_io:
+            server_conf += 'ignore-unknown-option fast-io\n'
+            server_conf += 'fast-io\n'
+
+        server_conf += 'ignore-unknown-option allow-compression\n'
+        server_conf += 'allow-compression no\n'
+        if ovpn_comp >= 2:
+            server_conf += 'compress migrate\n'
         else:
             server_conf += 'comp-lzo no\npush "comp-lzo no"\n'
-
-        server_conf += JUMBO_FRAMES[self.server.jumbo_frames]
 
         if push:
             server_conf += push
@@ -351,12 +596,16 @@ class ServerInstance(object):
                 host_name=settings.local.host.name,
                 server_id=self.server.id,
                 server_name=self.server.name,
+                wg=self.server.wg,
                 port=self.server.port,
+                port_wg=self.server.port_wg,
                 protocol=self.server.protocol,
                 ipv6=self.server.ipv6,
                 ipv6_firewall=self.server.ipv6_firewall,
                 network=self.server.network,
                 network6=self.server.network6,
+                network_wg=self.server.network_wg,
+                network6_wg=self.server.network6_wg,
                 network_mode=self.server.network_mode,
                 network_start=self.server.network_start,
                 network_stop=self.server.network_end,
@@ -373,17 +622,19 @@ class ServerInstance(object):
                 inter_client=self.server.inter_client,
                 ping_interval=self.server.ping_interval,
                 ping_timeout=self.server.ping_timeout,
+                ping_interval_wg=self.server.ping_interval_wg,
+                ping_timeout_wg=self.server.ping_timeout_wg,
                 link_ping_interval=self.server.link_ping_interval,
                 link_ping_timeout=self.server.link_ping_timeout,
-                allowed_devices=self.server.allowed_devices,
                 max_clients=self.server.max_clients,
                 replica_count=self.server.replica_count,
                 dns_mapping=self.server.dns_mapping,
                 debug=self.server.debug,
-                routes=routes,
                 interface=self.interface,
+                interface_wg=self.interface_wg,
                 bridge_interface=self.bridge_interface,
                 vxlan=self.vxlan,
+                routes=routes,
             )
 
             if returns:
@@ -392,31 +643,40 @@ class ServerInstance(object):
                         continue
                     server_conf += return_val.strip() + '\n'
 
-        server_conf += '<ca>\n%s\n</ca>\n' % self.server.ca_certificate
+        self.server.generate_ca_cert()
+        self.server.commit('ca_certificate')
+
+        server_conf += '<ca>\n%s\n</ca>\n' % utils.filter_pem(
+            self.server.ca_certificate)
 
         if self.server.tls_auth:
+            tls_mode = settings.vpn.tls_mode
+            if tls_mode not in ('tls-auth', 'tls-crypt'):
+                raise ValueError('Unknown tls mode')
             server_conf += \
-                'key-direction 0\n<tls-auth>\n%s\n</tls-auth>\n' % (
-                self.server.tls_auth_key)
+                'key-direction 0\n<%s>\n%s\n</%s>\n' % (
+                    tls_mode, utils.filter_pem(self.server.tls_auth_key),
+                    tls_mode)
 
-        server_conf += '<cert>\n%s\n</cert>\n' % utils.get_cert_block(
-            self.primary_user.certificate)
-        server_conf += '<key>\n%s\n</key>\n' % self.primary_user.private_key
-        server_conf += '<dh>\n%s\n</dh>\n' % self.server.dh_params
+        server_conf += '<cert>\n%s\n</cert>\n' % utils.filter_pem(
+            utils.get_cert_block(self.primary_user.certificate))
+        server_conf += '<key>\n%s\n</key>\n' % utils.filter_pem(
+            self.primary_user.private_key)
+        server_conf += '<dh>\n%s\n</dh>\n' % utils.filter_pem(
+            self.server.dh_params)
 
         with open(self.ovpn_conf_path, 'w') as ovpn_conf:
-            os.chmod(self.ovpn_conf_path, 0600)
+            if drop_permissions:
+                os.chown(
+                    self.ovpn_conf_path,
+                    pwd.getpwnam(unix_user)[2],
+                    grp.getgrnam(unix_group)[2],
+                )
+            os.chmod(self.ovpn_conf_path, 0o600)
             ovpn_conf.write(server_conf)
 
     def enable_ip_forwarding(self):
-        try:
-            utils.check_output_logged(
-                ['sysctl', '-w', 'net.ipv4.ip_forward=1'])
-        except subprocess.CalledProcessError:
-            logger.exception('Failed to enable IP forwarding', 'server',
-                server_id=self.server.id,
-            )
-            raise
+        system.sysctl_upsert('net.ipv4.ip_forward', '1')
 
         if self.server.ipv6:
             keys = []
@@ -426,19 +686,10 @@ class ServerInstance(object):
                 if '.accept_ra =' in line:
                     keys.append(line.split('=')[0].strip())
 
-            try:
-                for key in keys:
-                    utils.check_output_logged([
-                        'sysctl',
-                        '-w',
-                        '%s=2' % key,
-                    ])
-                utils.check_output_logged(
-                    ['sysctl', '-w', 'net.ipv6.conf.all.forwarding=1'])
-            except subprocess.CalledProcessError:
-                logger.exception('Failed to enable IPv6 forwarding', 'server',
-                    server_id=self.server.id,
-                )
+            for key in keys:
+                system.sysctl_upsert(key, '2', required=False)
+            system.sysctl_upsert(
+                'net.ipv6.conf.all.forwarding', '1', required=False)
 
     def bridge_start(self):
         if self.server.network_mode != BRIDGE:
@@ -450,9 +701,39 @@ class ServerInstance(object):
                 self.interface,
             )
         except BridgeLookupError:
-            self.server.output.push_output(
+            self.server.output.push_message(
                 'ERROR Failed to find bridged network interface')
             raise
+
+    def bridge_up(self):
+        if self.server.network_mode != BRIDGE:
+            return
+
+        time.sleep(1)
+
+        try:
+            utils.check_output_logged([
+                'ip',
+                'link',
+                'set',
+                'up',
+                self.interface,
+            ])
+        except BridgeLookupError:
+            time.sleep(1)
+
+            try:
+                utils.check_output_logged([
+                    'ip',
+                    'link',
+                    'set',
+                    'up',
+                    self.interface,
+                ])
+            except BridgeLookupError:
+                self.server.output.push_message(
+                    'ERROR Failed to bring up bridge interface')
+                raise
 
     def bridge_stop(self):
         if self.server.network_mode != BRIDGE:
@@ -461,6 +742,8 @@ class ServerInstance(object):
         rem_interface(self.server.network, self.interface)
 
     def generate_iptables_rules(self):
+        from pritunl.server.utils import iter_servers
+
         server_addr = utils.get_network_gateway(self.server.network)
         server_addr6 = utils.get_network_gateway(self.server.network6)
         ipv6_firewall = self.server.ipv6_firewall and \
@@ -502,8 +785,8 @@ class ServerInstance(object):
                     default_interface = line_split[7]
 
                 routes.append((
-                    ipaddress.IPNetwork('%s/%s' % (line_split[0],
-                        utils.subnet_to_cidr(line_split[2]))),
+                    ipaddress.ip_network('%s/%s' % (line_split[0],
+                        utils.subnet_to_cidr(line_split[2])), strict=False),
                     line_split[7]
                 ))
         routes.reverse()
@@ -556,29 +839,54 @@ class ServerInstance(object):
                     'Failed to find default IPv6 network interface')
         routes6.reverse()
 
-        interfaces = set()
-        interfaces6 = set()
+        vpn_networks = []
+        for svr in iter_servers(fields=(
+                'id', 'wg', 'network', 'network_wg', 'network_start',
+                'network_end', 'network_lock', 'ipv6')):
+            if svr.id == self.server.id or not svr.network:
+                continue
 
+            svr_networks = [svr.network]
+            if svr.ipv6:
+                svr_networks.append(svr.network6)
+            if svr.wg and svr.network_wg:
+                svr_networks.append(svr.network_wg)
+                if svr.ipv6:
+                    svr_networks.append(svr.network6_wg)
+
+            for svr_network in svr_networks:
+                vpn_networks.append(ipaddress.ip_network(
+                    svr_network, strict=False))
+
+        table_routes = []
+        table_throw_routes = []
         for route in self.server.get_routes(
                     include_hidden=True,
                     include_server_links=True,
                     include_default=True,
+                    include_dns_routes=True,
                 ):
             if route['virtual_network'] or route['link_virtual_network']:
                 self.iptables.add_nat_network(route['network'])
 
-            if route['virtual_network'] or route['net_gateway']:
+            if route['virtual_network']:
                 continue
 
             network = route['network']
             is6 = ':' in network
-            network_obj = ipaddress.IPNetwork(network)
+            network_obj = ipaddress.ip_network(network, strict=False)
+
+            if route['net_gateway']:
+                self.iptables.add_deny_route(
+                    network,
+                )
+                continue
 
             interface = route['nat_interface']
             if is6:
                 if not interface:
                     for route_net, route_intf in routes6:
-                        if network_obj in route_net:
+                        if network_obj.subnet_of(route_net):
                             interface = route_intf
                             break
 
@@ -591,11 +899,10 @@ class ServerInstance(object):
                             network=network,
                         )
                         interface = default_interface6
-                interfaces6.add(interface)
             else:
                 if not interface:
                     for route_net, route_intf in routes:
-                        if network_obj in route_net:
+                        if network_obj.subnet_of(route_net):
                             interface = route_intf
                             break
 
@@ -608,7 +915,6 @@ class ServerInstance(object):
                             network=network,
                         )
                         interface = default_interface
-                interfaces.add(interface)
 
             nat = route['nat']
             if network == '::/0' and self.server.ipv6 and \
@@ -622,16 +928,46 @@ class ServerInstance(object):
                     nat=False,
                 )
 
+            if route['server_link'] or route['network_link']:
+                table_throw_routes.append(network)
+            elif not nat:
+                if network_obj in vpn_networks:
+                    table_throw_routes.append(network)
+                else:
+                    table_routes.append(network)
+                    for vpn_net_obj in vpn_networks:
+                        if vpn_net_obj.version != network_obj.version:
+                            continue
+                        if vpn_net_obj.subnet_of(network_obj):
+                            table_throw_routes.append(str(vpn_net_obj))
+
+            nat_interface = route['nat_interface']
+            if network == '0.0.0.0/0' or network == '::/0':
+                nat_interface = interface
+
             self.iptables.add_route(
                 network,
                 nat=nat,
-                nat_interface=interface,
+                nat_interface=nat_interface,
             )
+
+        table_throw_routes.append(self.server.network)
+        if self.server.ipv6:
+            table_throw_routes.append(self.server.network6)
+        if self.server.wg:
+            table_throw_routes.append(self.server.network_wg)
+            if self.server.ipv6:
+                table_throw_routes.append(self.server.network6_wg)
 
         if self.vxlan:
             self.iptables.add_route(self.vxlan.vxlan_net)
+            table_throw_routes.append(self.vxlan.vxlan_net)
             if self.server.ipv6:
                 self.iptables.add_route(self.vxlan.vxlan_net6)
+                table_throw_routes.append(self.vxlan.vxlan_net6)
+
+        self.table_routes = table_routes
+        self.table_throw_routes = table_throw_routes
 
         self.iptables.generate()
 
@@ -676,8 +1012,8 @@ class ServerInstance(object):
                     default_interface = line_split[7]
 
                 routes.append((
-                    ipaddress.IPNetwork('%s/%s' % (line_split[0],
-                        utils.subnet_to_cidr(line_split[2]))),
+                    ipaddress.ip_network('%s/%s' % (line_split[0],
+                        utils.subnet_to_cidr(line_split[2])), strict=False),
                     line_split[7]
                 ))
         routes.reverse()
@@ -730,26 +1066,30 @@ class ServerInstance(object):
                     'Failed to find default IPv6 network interface')
         routes6.reverse()
 
-        interfaces = set()
-        interfaces6 = set()
-
         for route in self.server.get_routes(
             include_hidden=True,
             include_server_links=True,
             include_default=True,
+            include_dns_routes=True,
         ):
-            if route['virtual_network'] or route['net_gateway']:
+            if route['virtual_network']:
                 continue
 
             network = route['network']
             is6 = ':' in network
-            network_obj = ipaddress.IPNetwork(network)
+            network_obj = ipaddress.ip_network(network, strict=False)
+
+            if route['net_gateway']:
+                self.iptables_wg.add_deny_route(
+                    network,
+                )
+                continue
 
             interface = route['nat_interface']
             if is6:
                 if not interface:
                     for route_net, route_intf in routes6:
-                        if network_obj in route_net:
+                        if network_obj.subnet_of(route_net):
                             interface = route_intf
                             break
 
@@ -760,13 +1100,12 @@ class ServerInstance(object):
                             'server',
                             server_id=self.server.id,
                             network=network,
-                            )
+                        )
                         interface = default_interface6
-                interfaces6.add(interface)
             else:
                 if not interface:
                     for route_net, route_intf in routes:
-                        if network_obj in route_net:
+                        if network_obj.subnet_of(route_net):
                             interface = route_intf
                             break
 
@@ -777,9 +1116,8 @@ class ServerInstance(object):
                             'server',
                             server_id=self.server.id,
                             network=network,
-                            )
+                        )
                         interface = default_interface
-                interfaces.add(interface)
 
             nat = route['nat']
             if network == '::/0' and self.server.ipv6 and \
@@ -793,10 +1131,14 @@ class ServerInstance(object):
                     nat=False,
                 )
 
+            nat_interface = route['nat_interface']
+            if network == '0.0.0.0/0' or network == '::/0':
+                nat_interface = interface
+
             self.iptables_wg.add_route(
                 network,
                 nat=nat,
-                nat_interface=interface,
+                nat_interface=nat_interface,
             )
 
         if self.vxlan:
@@ -818,11 +1160,10 @@ class ServerInstance(object):
                 '-t', 'nat',
                 '-o', self.interface,
                 '-j', 'MASQUERADE',
-                '-m', 'comment',
-                '--comment', 'pritunl-%s' % self.server.id,
             ]
             self.iptables.add_rule(rule)
-            self.iptables.add_rule6(rule)
+            if self.server.ipv6:
+                self.iptables.add_rule6(rule)
 
             if self.server.wg:
                 rule = [
@@ -830,11 +1171,10 @@ class ServerInstance(object):
                     '-t', 'nat',
                     '-o', self.interface_wg,
                     '-j', 'MASQUERADE',
-                    '-m', 'comment',
-                    '--comment', 'pritunl-%s' % self.server.id,
                 ]
                 self.iptables_wg.add_rule(rule)
-                self.iptables_wg.add_rule6(rule)
+                if self.server.ipv6:
+                    self.iptables_wg.add_rule6(rule)
         finally:
             self.iptables_lock.release()
 
@@ -866,7 +1206,7 @@ class ServerInstance(object):
             logger.exception('Failed to start ovpn process', 'server',
                 server_id=self.server.id,
             )
-            self.server.output.push_output(traceback.format_exc())
+            self.server.output.push_message(traceback.format_exc())
             raise
 
     def interrupter_sleep(self, length):
@@ -894,7 +1234,7 @@ class ServerInstance(object):
             yield
 
             try:
-                self.server.output.push_output(line)
+                self.server.output.push_output(line.decode())
             except:
                 logger.exception('Failed to push vpn output', 'server',
                     server_id=self.server.id,
@@ -915,7 +1255,7 @@ class ServerInstance(object):
             yield
 
             try:
-                self.server.output.push_output(line)
+                self.server.output.push_output(line.decode())
             except:
                 logger.exception('Failed to push vpn output', 'server',
                     server_id=self.server.id,
@@ -924,11 +1264,13 @@ class ServerInstance(object):
             yield
 
     def openvpn_output(self):
-        thread = threading.Thread(target=self._openvpn_stdout)
+        thread = threading.Thread(name="InstanceOvpnStdout",
+            target=self._openvpn_stdout)
         thread.daemon = True
         thread.start()
 
-        thread = threading.Thread(target=self._openvpn_stderr)
+        thread = threading.Thread(name="InstanceOvpnStderr",
+            target=self._openvpn_stderr)
         thread.daemon = True
         thread.start()
 
@@ -956,7 +1298,7 @@ class ServerInstance(object):
                             instance_link.stop()
 
                         self.clean_exit = True
-                        for _ in xrange(10):
+                        for _ in range(10):
                             self.process.send_signal(signal.SIGKILL)
                             time.sleep(0.01)
                 except OSError:
@@ -976,17 +1318,17 @@ class ServerInstance(object):
 
             while not self.startup_interrupt:
                 try:
-                    doc = self.collection.find_and_modify({
+                    doc = self.collection.find_one_and_update({
                         '_id': self.server.id,
                         'availability_group': \
                             settings.local.host.availability_group,
                         'instances.instance_id': self.id,
                     }, {'$set': {
                         'instances.$.ping_timestamp': utils.now(),
-                    }}, fields={
+                    }}, {
                         '_id': False,
                         'instances': True,
-                    }, new=True)
+                    }, return_document=True)
 
                     yield
 
@@ -1038,18 +1380,28 @@ class ServerInstance(object):
             error_count = 0
 
             while not self.interrupt:
+                if settings.local.vpn_state == DISABLED:
+                    logger.warning(
+                        'VPN server disabled',
+                        'server',
+                        message=settings.local.notification,
+                    )
+                    if self.stop_process():
+                        return
+                    continue
+
                 try:
-                    doc = self.collection.find_and_modify({
+                    doc = self.collection.find_one_and_update({
                         '_id': self.server.id,
                         'availability_group': \
                             settings.local.host.availability_group,
                         'instances.instance_id': self.id,
                     }, {'$set': {
                         'instances.$.ping_timestamp': utils.now(),
-                    }}, fields={
+                    }}, {
                         '_id': False,
                         'instances': True,
-                    }, new=True)
+                    }, return_document=True)
 
                     yield
 
@@ -1059,7 +1411,8 @@ class ServerInstance(object):
                         })
 
                         doc_hosts = ((doc or {}).get('hosts') or [])
-                        if settings.local.host_id in doc_hosts:
+                        if settings.local.host_id in doc_hosts and \
+                                not self.sock_interrupt:
                             logger.error(
                                 'Instance doc lost, stopping server. ' +
                                 'Check datetime settings',
@@ -1128,6 +1481,16 @@ class ServerInstance(object):
                             except KeyError:
                                 pass
 
+                    if not self.route_advertisements and \
+                            self.advertise_args:
+                        yield
+
+                        vpc_region, vpc_id, networks, advertise_resources = \
+                            self.advertise_args
+                        self.reserve_route_advertisement(
+                            vpc_region, vpc_id, networks,
+                            advertise_resources=advertise_resources)
+
                     yield
                 except GeneratorExit:
                     pass
@@ -1143,28 +1506,11 @@ class ServerInstance(object):
         except GeneratorExit:
             pass
 
-    def _iptables_thread(self):
-        if not settings.vpn.iptables_update:
-            return
-
-        if self.interrupter_sleep(settings.vpn.iptables_update_rate):
-            return
-
-        while not self.interrupt:
-            try:
-                self.iptables.upsert_rules(log=True)
-                if self.server.wg:
-                    self.iptables_wg.upsert_rules(log=True)
-                if self.interrupter_sleep(
-                        settings.vpn.iptables_update_rate):
-                    return
-            except:
-                logger.exception('Error in iptables thread', 'server',
-                    server_id=self.server.id,
-                )
-                time.sleep(1)
-
     def init_route_advertisements(self):
+        advertise_networks = []
+        advertise_resources = {}
+        advertise_vpc_region = None
+        advertise_vpc_id = None
         for route in self.server.get_routes(include_server_links=True):
             advertise = route['advertise']
             vpc_region = route['vpc_region']
@@ -1179,67 +1525,136 @@ class ServerInstance(object):
                 network = netmap
 
             if advertise or (vpc_region and vpc_id):
-                self.reserve_route_advertisement(
-                    vpc_region, vpc_id, network)
+                advertise_networks.append(network)
+                if vpc_region and vpc_id and not advertise_vpc_id:
+                    advertise_vpc_region = vpc_region
+                    advertise_vpc_id = vpc_id
+                route_resource = route.get('advertise_resource')
+                if route_resource:
+                    advertise_resources[network] = route_resource
+
+        if advertise_networks:
+            self.reserve_route_advertisement(
+                advertise_vpc_region, advertise_vpc_id, advertise_networks,
+                advertise_resources=advertise_resources)
 
     def clear_route_advertisements(self):
         for ra_id in self.route_advertisements.copy():
-            self.routes_collection.remove({
+            self.routes_collection.delete_one({
                 '_id': ra_id,
+                'instance_id': self.id,
             })
 
-    def reserve_route_advertisement(self, vpc_region, vpc_id, network):
+    def reserve_route_advertisement(self, vpc_region, vpc_id, networks,
+            advertise_resources=None):
         cloud_provider = settings.app.cloud_provider
         if not cloud_provider:
             return
 
-        ra_id = '%s_%s_%s' % (self.server.id, vpc_id, network)
+        self.advertise_args = (vpc_region, vpc_id, networks,
+            advertise_resources)
+
+        oracle_api_delay = settings.app.oracle_api_delay / 1000
         timestamp_spec = utils.now() - datetime.timedelta(
             seconds=settings.vpn.route_ping_ttl)
 
         try:
+            vxlan_addr = None
+            vxlan_addr6 = None
+            if self.vxlan:
+                vxlan_addr = self.vxlan.vxlan_addr
+                vxlan_addr6 = self.vxlan.vxlan_addr6
+
             self.routes_collection.update_one({
-                '_id': ra_id,
-                'timestamp': {'$lt': timestamp_spec},
+                '_id': self.server.id,
+                '$or': [
+                    {'timestamp': {'$lt': timestamp_spec}},
+                    {'instance_id': self.id},
+                ],
             }, {'$set': {
                 'instance_id': self.id,
                 'server_id': self.server.id,
                 'vpc_region': vpc_region,
                 'vpc_id': vpc_id,
-                'network': network,
+                'networks': networks,
+                'vxlan_addr': vxlan_addr,
+                'vxlan_addr6': vxlan_addr6,
                 'timestamp': utils.now(),
             }}, upsert=True)
 
-            if cloud_provider == 'aws':
-                utils.add_vpc_route(network)
-            elif cloud_provider == 'oracle':
-                utils.oracle_add_route(network)
-            else:
-                logger.error('Unknown cloud provider type', 'server',
-                    cloud_provider=settings.app.cloud_provider,
-                    network=network,
-                )
+            for network in networks:
+                resource = None
+                if advertise_resources:
+                    resource = advertise_resources.get(network)
+
+                if cloud_provider == 'aws':
+                    utils.add_vpc_route(network,
+                        route_table_ids=resource)
+                elif cloud_provider == 'oracle':
+                    utils.oracle_add_route(network,
+                        route_table_ids=resource)
+                    time.sleep(oracle_api_delay)
+                elif cloud_provider == 'pritunl':
+                    utils.pritunl_cloud_add_route(network,
+                        route_table_ids=resource)
+                else:
+                    logger.error('Unknown cloud provider type', 'server',
+                        cloud_provider=settings.app.cloud_provider,
+                        network=network,
+                    )
 
             if self.vxlan:
-                if network == self.server.network:
-                    vxlan_net = self.vxlan.vxlan_net
-                    if cloud_provider == 'aws':
-                        utils.add_vpc_route(vxlan_net)
-                    elif cloud_provider == 'oracle':
-                        utils.oracle_add_route(vxlan_net)
+                for network in networks:
+                    if network == self.server.network:
+                        vxlan_net = self.vxlan.vxlan_net
+                        if cloud_provider == 'aws':
+                            utils.add_vpc_route(vxlan_net)
+                        elif cloud_provider == 'oracle':
+                            utils.oracle_add_route(vxlan_net)
+                            time.sleep(oracle_api_delay)
+                        elif cloud_provider == 'pritunl':
+                            utils.pritunl_cloud_add_route(vxlan_net)
 
-                elif network == self.server.network6:
-                    vxlan_net6 = utils.net4to6x64(
-                        settings.vpn.ipv6_prefix,
-                        self.vxlan.vxlan_net,
-                    )
-                    if cloud_provider == 'aws':
-                        utils.add_vpc_route(vxlan_net6)
-                    elif cloud_provider == 'oracle':
-                        utils.oracle_add_route(vxlan_net6)
+                    elif network == self.server.network6:
+                        vxlan_net6 = utils.net4to6x64(
+                            settings.vpn.ipv6_prefix,
+                            self.vxlan.vxlan_net,
+                        )
+                        if cloud_provider == 'aws':
+                            utils.add_vpc_route(vxlan_net6)
+                        elif cloud_provider == 'oracle':
+                            utils.oracle_add_route(vxlan_net6)
+                            time.sleep(oracle_api_delay)
+                        elif cloud_provider == 'pritunl':
+                            utils.pritunl_cloud_add_route(vxlan_net6)
 
-            self.route_advertisements.add(ra_id)
+            self.tables_clear(networks=networks)
+
+            logger.info('Advertising routes', 'server',
+                server_id=self.server.id,
+                instance_id=self.id,
+                cloud_provider=cloud_provider,
+                networks=networks,
+            )
+
+            if self.vxlan:
+                messenger.publish('instance', ['route_advertised',
+                    self.server.id, self.vxlan.vxlan_addr,
+                    self.vxlan.vxlan_addr6, networks])
+
+            self.route_advertisements.add(self.server.id)
         except pymongo.errors.DuplicateKeyError:
+            doc = self.routes_collection.find_one({
+                '_id': self.server.id,
+            })
+
+            if doc and doc.get('instance_id') != self.id:
+                vxlan_addr = doc.get('vxlan_addr')
+                vxlan_addr6 = doc.get('vxlan_addr6')
+                if vxlan_addr or vxlan_addr6:
+                    for network in doc.get('networks', []):
+                        self.tables_add(vxlan_addr, vxlan_addr6, network)
+
             return
         except:
             logger.exception('Failed to add vpc route', 'server',
@@ -1247,7 +1662,7 @@ class ServerInstance(object):
                 instance_id=self.id,
                 vpc_region=vpc_region,
                 vpc_id=vpc_id,
-                network=network,
+                networks=networks,
             )
 
     def start_wg(self):
@@ -1283,7 +1698,7 @@ class ServerInstance(object):
             raise
 
         with open(self.wg_private_key_path, 'w') as privatekey_file:
-            os.chmod(self.ovpn_conf_path, 0600)
+            os.chmod(self.wg_private_key_path, 0o600)
             privatekey_file.write(private_key)
 
         self.wg_private_key = private_key.strip()
@@ -1308,6 +1723,16 @@ class ServerInstance(object):
                 server_id=self.server.id,
             )
             raise
+
+        if self.server.mss_fix:
+            try:
+                utils.check_call_silent([
+                    'ip', 'link',
+                    'set', 'dev', self.interface_wg,
+                    'mtu', '%s' % self.server.mss_fix,
+                ])
+            except subprocess.CalledProcessError:
+                pass
 
         server_addr = utils.get_network_gateway_cidr(
             self.server.network_wg)
@@ -1387,7 +1812,7 @@ class ServerInstance(object):
             )
 
     def connect_wg(self, wg_public_key, virt_address, virt_address6,
-            network_links, network_links6):
+            network_links, network_links6, preshared_key=None):
         allowed_ips = virt_address.split('/')[0] + '/32'
         if self.server.ipv6 and virt_address6:
             allowed_ips += ',' + virt_address6.split('/')[0] + '/128'
@@ -1398,21 +1823,45 @@ class ServerInstance(object):
         for network_link in network_links6:
             allowed_ips += ',' + network_link
 
+        args = [
+            'wg', 'set', self.interface_wg,
+            'peer', wg_public_key,
+        ]
+
+        psk_path = None
+        if preshared_key:
+            psk_path = os.path.join(
+                self._temp_path, WG_PSK_NAME % utils.rand_str(32))
+            args += ['preshared-key', psk_path]
+
+        args += [
+            'persistent-keepalive', '10',
+            'allowed-ips', allowed_ips,
+        ]
+
         try:
-            utils.check_output_logged([
-                'wg', 'set', self.interface_wg,
-                'peer', wg_public_key,
-                'persistent-keepalive', '10',
-                'allowed-ips', allowed_ips,
-            ])
+            if psk_path:
+                psk_fd = os.open(psk_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(psk_fd, 'w') as psk_file:
+                    psk_file.write(preshared_key + '\n')
+
+            utils.check_output_logged(args)
         except subprocess.CalledProcessError:
             logger.exception('Failed to add wg peer', 'server',
                 server_id=self.server.id,
             )
             raise
+        finally:
+            if psk_path:
+                try:
+                    os.remove(psk_path)
+                except OSError:
+                    pass
 
-    def disconnect_wg(self, wg_public_key):
-        for i in xrange(10):
+    def disconnect_wg(self, wg_public_key, reason=""):
+        self.server.output.push_message('wg-client-kill "%s"' % reason)
+        for i in range(10):
             try:
                 utils.check_output_logged([
                     'wg', 'set', self.interface_wg,
@@ -1439,19 +1888,18 @@ class ServerInstance(object):
         self.instance_com.clients.disconnected(wg_public_key)
 
     def start_threads(self, cursor_id):
-        thread = threading.Thread(target=self._sub_thread, args=(cursor_id,))
+        thread = threading.Thread(name="InstanceSub",
+            target=self._sub_thread, args=(cursor_id,))
         thread.daemon = True
         thread.start()
 
-        thread = threading.Thread(target=self._keep_alive_thread)
+        thread = threading.Thread(name="InstanceKeepAlive",
+            target=self._keep_alive_thread)
         thread.daemon = True
         thread.start()
 
-        thread = threading.Thread(target=self._route_ad_keep_alive_thread)
-        thread.daemon = True
-        thread.start()
-
-        thread = threading.Thread(target=self._iptables_thread)
+        thread = threading.Thread(name="InstanceRouteKeepAlive",
+            target=self._route_ad_keep_alive_thread)
         thread.daemon = True
         thread.start()
 
@@ -1466,16 +1914,40 @@ class ServerInstance(object):
             route_count=len(self.server.routes),
             network=self.server.network,
             network6=self.server.network6,
+            ovpn_dco=self.server.ovpn_dco,
+            dynamic_firewall=self.server.dynamic_firewall,
+            bypass_sso_auth=self.server.bypass_sso_auth,
+            geo_sort=self.server.geo_sort,
+            force_connect=self.server.force_connect,
+            sso_auth=self.server.sso_auth,
+            sso_webauth=self.server.sso_webauth,
+            route_dns=self.server.route_dns,
+            device_auth=self.server.device_auth,
             host_id=settings.local.host.id,
             host_address=settings.local.host.local_addr,
             host_address6=settings.local.host.local_addr6,
             host_networks=settings.local.host.local_networks,
             cur_timestamp=utils.now(),
             libipt=settings.vpn.lib_iptables,
+            kem=settings.vpn.kem,
+            kem_key=bool(self.server.auth_kem_public_key),
         )
 
+        if self.server.dh_param_bits < 2048:
+            logger.info('Regenerating DH params to 2048 bits',
+                'server',
+                server_id=self.server.id,
+                instance_id=self.id,
+            )
+            self.server.dh_param_bits = 2048
+            self.server.commit('dh_param_bits')
+            self.server.queue_dh_params(block=True)
+            event.Event(type=SERVERS_UPDATED)
+
         def timeout():
-            logger.error('Server startup timed out, stopping server',
+            logger.error(
+                'Server startup timed out, stopping server. ' +
+                'Use clear-message-cache command.',
                 'server',
                 server_id=self.server.id,
                 instance_id=self.id,
@@ -1484,10 +1956,13 @@ class ServerInstance(object):
             self.stop_process()
 
         startup_keepalive_thread = threading.Thread(
+            name="InstanceStartupKeepAlive",
             target=self._startup_keepalive_thread)
         startup_keepalive_thread.daemon = True
 
         self.state = 'init'
+        if self.server.debug:
+            self.server.output.push_message('State: ' + self.state)
         timer = threading.Timer(settings.vpn.startup_timeout, timeout)
         timer.daemon = True
         timer.start()
@@ -1501,18 +1976,45 @@ class ServerInstance(object):
                 return
 
             self.state = 'temp_path'
-            os.makedirs(self._temp_path)
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
+            self._temp_path = utils.get_temp_path()
+            self.ovpn_conf_path = os.path.join(
+                self._temp_path, OVPN_CONF_NAME)
+            self.wg_private_key_path = os.path.join(
+                self._temp_path, WG_PRIVATE_KEY_NAME)
 
             if self.is_interrupted():
                 return
 
             self.state = 'ip_forwarding'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.enable_ip_forwarding()
 
             if self.is_interrupted():
                 return
 
+            if self.server.ovpn_dco:
+                self.state = 'ovpn_dco'
+                try:
+                    utils.check_call_silent([
+                        'modprobe',
+                        'ovpn',
+                    ])
+                except:
+                    pass
+                try:
+                    utils.check_call_silent([
+                        'modprobe',
+                        'ovpn-dco-v2',
+                    ])
+                except:
+                    pass
+
             self.state = 'bridge_start'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.bridge_start()
 
             if self.is_interrupted():
@@ -1521,6 +2023,8 @@ class ServerInstance(object):
             if self.server.replicating and self.server.vxlan:
                 try:
                     self.state = 'get_vxlan'
+                    if self.server.debug:
+                        self.server.output.push_message('State: ' + self.state)
                     self.vxlan = vxlan.get_vxlan(self.server.id, self.id,
                         self.server.ipv6)
 
@@ -1528,6 +2032,8 @@ class ServerInstance(object):
                         return
 
                     self.state = 'start_vxlan'
+                    if self.server.debug:
+                        self.server.output.push_message('State: ' + self.state)
                     self.vxlan.start()
 
                     if self.is_interrupted():
@@ -1539,57 +2045,94 @@ class ServerInstance(object):
                     )
 
             self.state = 'generate_ovpn_conf'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.generate_ovpn_conf()
 
             if self.is_interrupted():
                 return
 
             self.state = 'generate_iptables_rules'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.generate_iptables_rules()
 
             if self.server.wg:
                 self.state = 'generate_iptables_rules_wg'
+                if self.server.debug:
+                    self.server.output.push_message('State: ' + self.state)
                 self.generate_iptables_rules_wg()
 
             if self.is_interrupted():
                 return
 
             self.state = 'publish'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.publish('started')
 
             if self.is_interrupted():
                 return
 
             self.state = 'startup_keepalive'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             startup_keepalive_thread.start()
 
             if self.is_interrupted():
                 return
 
+            self.state = 'clear_table_rules'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
+            self.tables_clear()
+
             self.state = 'upsert_iptables_rules'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.iptables.upsert_rules()
 
             if self.server.wg:
                 self.state = 'upsert_iptables_rules_wg'
+                if self.server.debug:
+                    self.server.output.push_message('State: ' + self.state)
                 self.iptables_wg.upsert_rules()
 
             if self.is_interrupted():
                 return
 
+            if self.server.dynamic_firewall:
+                self.state = 'dyanmic_firewall'
+                if self.server.debug:
+                    self.server.output.push_message('State: ' + self.state)
+                firewall.open_server(self.server.id, self.id,
+                    self.server.port, self.server.protocol,
+                    self.server.port_wg if self.server.wg else 0)
+
+                if self.is_interrupted():
+                    return
+
             self.state = 'init_route_advertisements'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.init_route_advertisements()
 
             if self.is_interrupted():
                 return
 
             self.state = 'openvpn_start'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.process = self.openvpn_start()
             self.start_threads(cursor_id)
+            self.openvpn_output()
 
             if self.is_interrupted():
                 return
 
             self.state = 'instance_com_start'
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
             self.instance_com = ServerInstanceCom(self.server, self)
             self.instance_com.start()
 
@@ -1598,6 +2141,8 @@ class ServerInstance(object):
 
             if send_events:
                 self.state = 'events'
+                if self.server.debug:
+                    self.server.output.push_message('State: ' + self.state)
                 event.Event(type=SERVERS_UPDATED)
                 event.Event(type=SERVER_HOSTS_UPDATED,
                     resource_id=self.server.id)
@@ -1614,6 +2159,8 @@ class ServerInstance(object):
                         continue
 
                     self.state = 'instance_link'
+                    if self.server.debug:
+                        self.server.output.push_message('State: ' + self.state)
                     instance_link = ServerInstanceLink(
                         server=self.server,
                         linked_server=linked_server,
@@ -1626,10 +2173,15 @@ class ServerInstance(object):
 
             if self.server.wg:
                 self.state = 'start_wg'
+                if self.server.debug:
+                    self.server.output.push_message('State: ' + self.state)
                 self.start_wg()
 
             self.state = 'running'
-            self.openvpn_output()
+            if self.server.debug:
+                self.server.output.push_message('State: ' + self.state)
+
+            self.bridge_up()
 
             if self.is_interrupted():
                 return
@@ -1643,12 +2195,16 @@ class ServerInstance(object):
                 host_name=settings.local.host.name,
                 server_id=self.server.id,
                 server_name=self.server.name,
+                wg=self.server.wg,
                 port=self.server.port,
+                port_wg=self.server.port_wg,
                 protocol=self.server.protocol,
                 ipv6=self.server.ipv6,
                 ipv6_firewall=self.server.ipv6_firewall,
                 network=self.server.network,
                 network6=self.server.network6,
+                network_wg=self.server.network_wg,
+                network6_wg=self.server.network6_wg,
                 network_mode=self.server.network_mode,
                 network_start=self.server.network_start,
                 network_stop=self.server.network_end,
@@ -1665,14 +2221,16 @@ class ServerInstance(object):
                 inter_client=self.server.inter_client,
                 ping_interval=self.server.ping_interval,
                 ping_timeout=self.server.ping_timeout,
+                ping_interval_wg=self.server.ping_interval_wg,
+                ping_timeout_wg=self.server.ping_timeout_wg,
                 link_ping_interval=self.server.link_ping_interval,
                 link_ping_timeout=self.server.link_ping_timeout,
-                allowed_devices=self.server.allowed_devices,
                 max_clients=self.server.max_clients,
                 replica_count=self.server.replica_count,
                 dns_mapping=self.server.dns_mapping,
                 debug=self.server.debug,
                 interface=self.interface,
+                interface_wg=self.interface_wg,
                 bridge_interface=self.bridge_interface,
                 vxlan=self.vxlan,
             )
@@ -1682,7 +2240,7 @@ class ServerInstance(object):
                         break
                     if self.is_interrupted():
                         self.stop_process()
-                    time.sleep(0.05)
+                    time.sleep(0.2)
             finally:
                 plugins.caller(
                     'server_stop',
@@ -1690,12 +2248,16 @@ class ServerInstance(object):
                     host_name=settings.local.host.name,
                     server_id=self.server.id,
                     server_name=self.server.name,
+                    wg=self.server.wg,
                     port=self.server.port,
+                    port_wg=self.server.port_wg,
                     protocol=self.server.protocol,
                     ipv6=self.server.ipv6,
                     ipv6_firewall=self.server.ipv6_firewall,
                     network=self.server.network,
                     network6=self.server.network6,
+                    network_wg=self.server.network_wg,
+                    network6_wg=self.server.network6_wg,
                     network_mode=self.server.network_mode,
                     network_start=self.server.network_start,
                     network_stop=self.server.network_end,
@@ -1712,14 +2274,16 @@ class ServerInstance(object):
                     inter_client=self.server.inter_client,
                     ping_interval=self.server.ping_interval,
                     ping_timeout=self.server.ping_timeout,
+                    ping_interval_wg=self.server.ping_interval_wg,
+                    ping_timeout_wg=self.server.ping_timeout_wg,
                     link_ping_interval=self.server.link_ping_interval,
                     link_ping_timeout=self.server.link_ping_timeout,
-                    allowed_devices=self.server.allowed_devices,
                     max_clients=self.server.max_clients,
                     replica_count=self.server.replica_count,
                     dns_mapping=self.server.dns_mapping,
                     debug=self.server.debug,
                     interface=self.interface,
+                    interface_wg=self.interface_wg,
                     bridge_interface=self.bridge_interface,
                     vxlan=self.vxlan,
                 )
@@ -1767,10 +2331,29 @@ class ServerInstance(object):
                 )
 
             try:
+                self.tables_clear()
+            except:
+                logger.exception('Server tables clean up error', 'server',
+                    server_id=self.server.id,
+                    instance_id=self.id,
+                )
+
+            try:
                 if self.server.wg:
                     self.iptables_wg.clear_rules()
             except:
                 logger.exception('Server iptables clean up error', 'server',
+                    server_id=self.server.id,
+                    instance_id=self.id,
+                )
+
+            try:
+                if self.server.dynamic_firewall:
+                    firewall.close_server(self.server.id, self.id,
+                        self.server.port, self.server.protocol,
+                        self.server.port_wg if self.server.wg else 0)
+            except:
+                logger.exception('Server firewall clean up error', 'server',
                     server_id=self.server.id,
                     instance_id=self.id,
                 )
@@ -1794,7 +2377,7 @@ class ServerInstance(object):
                 )
 
             try:
-                self.collection.update({
+                self.collection.update_one({
                     '_id': self.server.id,
                     'instances.instance_id': self.id,
                 }, {
@@ -1807,7 +2390,8 @@ class ServerInstance(object):
                         'instances_count': -1,
                     },
                 })
-                utils.rmtree(self._temp_path)
+                if self._temp_path:
+                    utils.rmtree(self._temp_path)
             except:
                 logger.exception('Server clean up error', 'server',
                     server_id=self.server.id,
@@ -1825,7 +2409,7 @@ class ServerInstance(object):
     def run(self, send_events=False):
         availability_group = settings.local.host.availability_group
 
-        response = self.collection.update({
+        response = self.collection.update_one({
             '_id': self.server.id,
             'status': ONLINE,
             'instances_count': {'$lt': self.server.replica_count},
@@ -1851,10 +2435,11 @@ class ServerInstance(object):
             },
         })
 
-        if not response['updatedExisting']:
+        if not bool(response.modified_count):
             return
 
-        threading.Thread(target=self._run_thread, args=(send_events,)).start()
+        threading.Thread(name="InstanceRun", target=self._run_thread,
+            args=(send_events,)).start()
 
 def get_instance(server_id):
     try:

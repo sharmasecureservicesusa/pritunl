@@ -16,6 +16,7 @@ define([
     errorMsg: 'Failed to saving server, server error occurred.',
     enterOk: false,
     hasAdvanced: true,
+    hasWarning: false,
     events: function() {
       return _.extend({
         'change .dh-param-bits select': 'onDhParamBits',
@@ -28,9 +29,19 @@ define([
         'click .ipv6-toggle': 'onIpv6Select',
         'click .multi-device-toggle': 'onMultiDeviceSelect',
         'click .vxlan-toggle': 'onVxlanSelect',
+        'click .hide-ovpn-toggle': 'onHideOvpnSelect',
+        'click .ovpn-dco-toggle': 'onOvpnDcoSelect',
+        'click .dynamic-firewall-toggle': 'onDynamicFirewallSelect',
+        'click .bypass-sso-auth-toggle': 'onBypassSsoAuthSelect',
+        'click .geo-sort-toggle': 'onGeoSortSelect',
+        'click .force-connect-toggle': 'onForceConnectSelect',
+        'click .route-dns-toggle': 'onRouteDnsSelect',
+        'click .device-auth-toggle': 'onDeviceAuthSelect',
+        'click .sso-auth-toggle': 'onSsoAuthSelect',
         'click .ipv6-firewall-toggle': 'onIpv6FirewallSelect',
         'click .wg-toggle': 'onWgSelect',
         'click .restrict-routes-toggle': 'onRestrictRoutesSelect',
+        'click .multihome-toggle': 'onMultihomeSelect',
         'change select.protocol, .cipher select, .network-mode select':
           'onInputChange',
         'click div.otp-auth-toggle': 'onInputChange'
@@ -40,6 +51,7 @@ define([
       return this.template(this.model.toJSON());
     },
     postRender: function() {
+      this.hasWarning = false;
       this.$('.groups input').select2({
         tags: [],
         tokenSeparators: [',', ' '],
@@ -49,13 +61,21 @@ define([
       this.$('.network-wg .label').tooltip();
       this.updateMaxHosts(false);
       this.updateMaxHosts(true);
+      if (parseInt(this.$('.dh-param-bits select').val(), 10) < 2048) {
+        this.setAlert('danger', 'Using DH Param Bits less then 2048 is ' +
+          'not compatible with newer versions of OpenSSL.', '.dh-param-bits');
+      }
     },
     onDhParamBits: function(evt) {
       var val = $(evt.target).val();
       if (val > 2048) {
-        this.setAlert('danger', 'Using dh parameters larger then 2048 can ' +
+        this.setAlert('danger', 'Using DH Param Bits larger then 2048 can ' +
           'take several hours to generate.', '.dh-param-bits');
+      } else if (val < 2048) {
+        this.setAlert('danger', 'Using DH Param Bits less then 2048 is ' +
+          'not compatible with newer versions of OpenSSL.', '.dh-param-bits');
       } else {
+        this.hasWarning = false;
         this.clearAlert();
       }
     },
@@ -202,29 +222,11 @@ define([
         this.$('.ipv6-toggle .selector').addClass('selected');
         this.$('.ipv6-toggle .selector-inner').show();
 
-        if (dnsServers.indexOf('8.8.4.4') !== -1 &&
-            dnsServers.indexOf('2001:4860:4860::8844') === -1) {
-          dnsServers.unshift('2001:4860:4860::8844');
-        }
-        if (dnsServers.indexOf('8.8.8.8') !== -1 &&
-            dnsServers.indexOf('2001:4860:4860::8888') === -1) {
-          dnsServers.unshift('2001:4860:4860::8888');
-        }
-
         this.$('.ipv6-firewall-toggle').show();
       }
       else {
         this.$('.ipv6-toggle .selector').removeClass('selected');
         this.$('.ipv6-toggle .selector-inner').hide();
-
-        var i = dnsServers.indexOf('2001:4860:4860::8888');
-        if (i !== -1) {
-          dnsServers.splice(i, 1);
-        }
-        i = dnsServers.indexOf('2001:4860:4860::8844');
-        if (i !== -1) {
-          dnsServers.splice(i, 1);
-        }
 
         this.$('.ipv6-firewall-toggle').hide();
       }
@@ -266,6 +268,159 @@ define([
     onVxlanSelect: function() {
       this.setVxlanSelect(!this.getVxlanSelect());
     },
+    getHideOvpnSelect: function() {
+      return this.$('.hide-ovpn-toggle .selector').hasClass(
+        'selected');
+    },
+    setHideOvpnSelect: function(state) {
+      if (state) {
+        this.$('.hide-ovpn-toggle .selector').addClass('selected');
+        this.$('.hide-ovpn-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.hide-ovpn-toggle .selector').removeClass('selected');
+        this.$('.hide-ovpn-toggle .selector-inner').hide();
+      }
+    },
+    onHideOvpnSelect: function() {
+      this.setHideOvpnSelect(!this.getHideOvpnSelect());
+    },
+    getOvpnDcoSelect: function() {
+      return this.$('.ovpn-dco-toggle .selector').hasClass(
+        'selected');
+    },
+    setOvpnDcoSelect: function(state) {
+      if (state) {
+        this.$('.ovpn-dco-toggle .selector').addClass('selected');
+        this.$('.ovpn-dco-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.ovpn-dco-toggle .selector').removeClass('selected');
+        this.$('.ovpn-dco-toggle .selector-inner').hide();
+      }
+    },
+    onOvpnDcoSelect: function() {
+      this.setOvpnDcoSelect(!this.getOvpnDcoSelect());
+    },
+    getDynamicFirewallSelect: function() {
+      return this.$('.dynamic-firewall-toggle .selector').hasClass(
+        'selected');
+    },
+    setDynamicFirewallSelect: function(state) {
+      if (state) {
+        this.$('.dynamic-firewall-toggle .selector').addClass('selected');
+        this.$('.dynamic-firewall-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.dynamic-firewall-toggle .selector').removeClass('selected');
+        this.$('.dynamic-firewall-toggle .selector-inner').hide();
+      }
+    },
+    onDynamicFirewallSelect: function() {
+      this.setDynamicFirewallSelect(!this.getDynamicFirewallSelect());
+    },
+    getBypassSsoAuthSelect: function() {
+      return this.$('.bypass-sso-auth-toggle .selector').hasClass(
+        'selected');
+    },
+    setBypassSsoAuthSelect: function(state) {
+      if (state) {
+        this.$('.bypass-sso-auth-toggle .selector').addClass('selected');
+        this.$('.bypass-sso-auth-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.bypass-sso-auth-toggle .selector').removeClass('selected');
+        this.$('.bypass-sso-auth-toggle .selector-inner').hide();
+      }
+    },
+    onBypassSsoAuthSelect: function() {
+      this.setBypassSsoAuthSelect(!this.getBypassSsoAuthSelect());
+    },
+    getGeoSortSelect: function() {
+      return this.$('.geo-sort-toggle .selector').hasClass(
+        'selected');
+    },
+    setGeoSortSelect: function(state) {
+      if (state) {
+        this.$('.geo-sort-toggle .selector').addClass('selected');
+        this.$('.geo-sort-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.geo-sort-toggle .selector').removeClass('selected');
+        this.$('.geo-sort-toggle .selector-inner').hide();
+      }
+    },
+    onGeoSortSelect: function() {
+      this.setGeoSortSelect(!this.getGeoSortSelect());
+    },
+    getForceConnectSelect: function() {
+      return this.$('.force-connect-toggle .selector').hasClass(
+        'selected');
+    },
+    setForceConnectSelect: function(state) {
+      if (state) {
+        this.$('.force-connect-toggle .selector').addClass('selected');
+        this.$('.force-connect-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.force-connect-toggle .selector').removeClass('selected');
+        this.$('.force-connect-toggle .selector-inner').hide();
+      }
+    },
+    onForceConnectSelect: function() {
+      this.setForceConnectSelect(!this.getForceConnectSelect());
+    },
+    getRouteDnsSelect: function() {
+      return this.$('.route-dns-toggle .selector').hasClass(
+        'selected');
+    },
+    setRouteDnsSelect: function(state) {
+      if (state) {
+        this.$('.route-dns-toggle .selector').addClass('selected');
+        this.$('.route-dns-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.route-dns-toggle .selector').removeClass('selected');
+        this.$('.route-dns-toggle .selector-inner').hide();
+      }
+    },
+    onRouteDnsSelect: function() {
+      this.setRouteDnsSelect(!this.getRouteDnsSelect());
+    },
+    getDeviceAuthSelect: function() {
+      return this.$('.device-auth-toggle .selector').hasClass(
+        'selected');
+    },
+    setDeviceAuthSelect: function(state) {
+      if (state) {
+        this.$('.device-auth-toggle .selector').addClass('selected');
+        this.$('.device-auth-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.device-auth-toggle .selector').removeClass('selected');
+        this.$('.device-auth-toggle .selector-inner').hide();
+      }
+    },
+    onDeviceAuthSelect: function() {
+      this.setDeviceAuthSelect(!this.getDeviceAuthSelect());
+    },
+    getSsoAuthSelect: function() {
+      return this.$('.sso-auth-toggle .selector').hasClass(
+        'selected');
+    },
+    setSsoAuthSelect: function(state) {
+      if (state) {
+        this.$('.sso-auth-toggle .selector').addClass('selected');
+        this.$('.sso-auth-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.sso-auth-toggle .selector').removeClass('selected');
+        this.$('.sso-auth-toggle .selector-inner').hide();
+      }
+    },
+    onSsoAuthSelect: function() {
+      this.setSsoAuthSelect(!this.getSsoAuthSelect());
+    },
     getIpv6FirewallSelect: function() {
       return this.$('.ipv6-firewall-toggle .selector').hasClass('selected');
     },
@@ -281,6 +436,22 @@ define([
     },
     onIpv6FirewallSelect: function() {
       this.setIpv6FirewallSelect(!this.getIpv6FirewallSelect());
+    },
+    getMultihomeSelect: function() {
+      return this.$('.multihome-toggle .selector').hasClass('selected');
+    },
+    setMultihomeSelect: function(state) {
+      if (state) {
+        this.$('.multihome-toggle .selector').addClass('selected');
+        this.$('.multihome-toggle .selector-inner').show();
+      }
+      else {
+        this.$('.multihome-toggle .selector').removeClass('selected');
+        this.$('.multihome-toggle .selector-inner').hide();
+      }
+    },
+    onMultihomeSelect: function() {
+      this.setMultihomeSelect(!this.getMultihomeSelect());
     },
     onInputChange: function(evt) {
       if ($(evt.target).parent().hasClass('network')) {
@@ -309,11 +480,16 @@ define([
         networkMode !== this.model.get('network_mode') ||
         otpAuth !== this.model.get('otp_auth')
       ) {
-        this.setAlert('warning', 'These changes will require users ' +
-          'that are not using an offical Pritunl client to download their ' +
-          'updated profile again before being able to connect. Users ' +
-          'using an offical Pritunl client will be able sync the changes.');
+        if (!this.hasWarning) {
+          this.hasWarning = true;
+          this.setAlert('warning', 'These changes will require users ' +
+            'that are not using an official Pritunl client to download ' +
+            'their updated profile again before being able to connect. ' +
+            'Users using an official Pritunl client will be able sync ' +
+            'the changes.');
+        }
       } else {
+        this.hasWarning = false;
         this.clearAlert();
       }
     },
@@ -401,6 +577,14 @@ define([
       var portWg = parseInt(this.$('.port-wg input').val(), 10);
       var protocol = this.$('select.protocol').val();
       var dhParamBits = parseInt(this.$('.dh-param-bits select').val(), 10);
+      var hideOvpn = this.getHideOvpnSelect();
+      var ovpnDco = this.getOvpnDcoSelect();
+      var dynamicFirewall = this.getDynamicFirewallSelect();
+      var bypassSsoAuth = this.getBypassSsoAuthSelect();
+      var geoSort = this.getGeoSortSelect();
+      var forceConnect = this.getForceConnectSelect();
+      var routeDns = this.getRouteDnsSelect();
+      var deviceAuth = this.getDeviceAuthSelect();
       var ipv6 = this.getIpv6Select();
       var ipv6Firewall = this.getIpv6FirewallSelect();
       var multiDevice = this.getMultiDeviceSelect();
@@ -409,6 +593,10 @@ define([
       var interClient = this.getInterClientSelect();
       var pingInterval = parseInt(this.$('.ping-interval input').val(), 10);
       var pingTimeout = parseInt(this.$('.ping-timeout input').val(), 10);
+      var pingIntervalWg = parseInt(this.$(
+        '.ping-interval-wg input').val(), 10);
+      var pingTimeoutWg = parseInt(this.$(
+        '.ping-timeout-wg input').val(), 10);
       var linkPingInterval = parseFloat(
         this.$('.link-ping-interval input').val(), 10);
       var linkPingTimeout = parseFloat(
@@ -424,6 +612,7 @@ define([
       var dnsMapping = this.getDnsMappingSelect();
       var debug = this.getDebugSelect();
       var otpAuth = this.getOtpAuthSelect();
+      var ssoAuth = this.getSsoAuthSelect();
       var restrictRoutes = this.getRestrictRoutesSelect();
       var wg = this.getWgSelect();
       var vxlan = this.getVxlanSelect();
@@ -440,7 +629,12 @@ define([
       var groups = this.getGroups();
       var preConnectMsg = this.$(
         '.pre-connect-msg textarea').val().trim() || null;
-      var mssFix = this.$('.mss-fix input').val() || null;
+      var mssFix =  parseInt(this.$('.mss-fix input').val(), 10) || null;
+      var tunMtu =  parseInt(this.$('.tun-mtu input').val(), 10) || null;
+      var fragment =  parseInt(this.$('.fragment input').val(), 10) || null;
+      var multihome = this.getMultihomeSelect();
+
+      this.hasWarning = false;
 
       if (!name) {
         this.setAlert('danger', 'Name can not be empty.', '.name');
@@ -494,18 +688,29 @@ define([
         'network_end': networkEnd,
         'restrict_routes': restrictRoutes,
         'wg': wg,
+        'hide_ovpn': hideOvpn,
+        'ovpn_dco': ovpnDco,
+        'dynamic_firewall': dynamicFirewall,
+        'bypass_sso_auth': bypassSsoAuth,
+        'geo_sort': geoSort,
+        'force_connect': forceConnect,
+        'route_dns': routeDns,
+        'device_auth': deviceAuth,
         'ipv6': ipv6,
         'ipv6_firewall': ipv6Firewall,
         'multi_device': multiDevice,
         'dns_servers': dnsServers,
         'search_domain': searchDomain,
         'otp_auth': otpAuth,
+        'sso_auth': ssoAuth,
         'cipher': cipher,
         'hash': hash,
         'block_outside_dns': blockOutsideDns,
         'inter_client': interClient,
         'ping_interval': pingInterval,
         'ping_timeout': pingTimeout,
+        'ping_interval_wg': pingIntervalWg,
+        'ping_timeout_wg': pingTimeoutWg,
         'link_ping_interval': linkPingInterval,
         'link_ping_timeout': linkPingTimeout,
         'inactive_timeout': inactiveTimeout,
@@ -518,6 +723,9 @@ define([
         'dns_mapping': dnsMapping,
         'debug': debug,
         'mss_fix': mssFix,
+        'tun_mtu': tunMtu,
+        'fragment': fragment,
+        'multihome': multihome,
         'pre_connect_msg': preConnectMsg
       };
 

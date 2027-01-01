@@ -6,11 +6,11 @@ from pritunl import logger
 from pritunl import event
 from pritunl import auth
 from pritunl import messenger
-from pritunl import ipaddress
 from pritunl import server
 from pritunl import settings
 
 import flask
+import ipaddress
 
 @app.app.route('/host', methods=['GET'])
 @app.app.route('/host/<hst>', methods=['GET'])
@@ -62,12 +62,12 @@ def host_put(hst=None):
             flask.request.json['name']) or utils.random_name()
 
     if 'public_address' in flask.request.json:
-        public_address = utils.filter_str(
+        public_address = utils.clean_address(
             flask.request.json['public_address'])
         hst.public_address = public_address
 
     if 'public_address6' in flask.request.json:
-        public_address6 = utils.filter_str(
+        public_address6 = utils.clean_address(
             flask.request.json['public_address6'])
         hst.public_address6 = public_address6
 
@@ -136,28 +136,31 @@ def host_put(hst=None):
         hst.proxy_ndp = proxy_ndp
 
     if 'local_address' in flask.request.json:
-        local_address = utils.filter_str(
+        local_address = utils.clean_address(
             flask.request.json['local_address'])
         hst.local_address = local_address
 
     if 'local_address6' in flask.request.json:
-        local_address6 = utils.filter_str(
+        local_address6 = utils.clean_address(
             flask.request.json['local_address6'])
         hst.local_address6 = local_address6
 
     if 'link_address' in flask.request.json:
-        link_address = utils.filter_str(
+        link_address = utils.clean_address(
             flask.request.json['link_address'])
         hst.link_address = link_address
 
     if 'sync_address' in flask.request.json:
-        sync_address = utils.filter_str(
+        sync_address = utils.clean_domain(
             flask.request.json['sync_address'])
         hst.sync_address = sync_address
 
     if 'availability_group' in flask.request.json:
         hst.availability_group = utils.filter_str(
             flask.request.json['availability_group']) or DEFAULT
+
+    if 'priority' in flask.request.json:
+        hst.priority = int(flask.request.json['priority'])
 
     hst.commit(hst.changed)
     event.Event(type=HOSTS_UPDATED)

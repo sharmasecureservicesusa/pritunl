@@ -5,12 +5,11 @@ from pritunl.server.server import Server, dict_fields
 
 from pritunl.constants import *
 from pritunl.exceptions import *
-from pritunl import transaction
 from pritunl import mongo
-from pritunl import ipaddress
 from pritunl import settings
 
 import math
+import ipaddress
 
 def new_server(**kwargs):
     server = Server(**kwargs)
@@ -24,10 +23,10 @@ def get_dict(id):
     return Server(id=id, fields=dict_fields).dict()
 
 def get_online_ipv6_count():
-    return Server.collection.find({
+    return Server.collection.count_documents({
         'status': ONLINE,
         'ipv6': True,
-    }).count()
+    })
 
 def get_used_resources(ignore_server_id):
     response = Server.collection.aggregate(([
@@ -74,7 +73,7 @@ def get_used_resources(ignore_server_id):
         }
 
     ports = set(used_resources['ports'] or [])
-    ports_wg = set(filter(None, used_resources['ports_wg']))
+    ports_wg = set([_f for _f in used_resources['ports_wg'] if _f])
     try:
         ports_wg.remove('udp')
     except KeyError:
@@ -82,11 +81,11 @@ def get_used_resources(ignore_server_id):
     ports = ports.union(ports_wg)
 
     networks = set(used_resources['networks'] or [])
-    networks_wg = set(filter(None, used_resources['networks_wg']))
+    networks_wg = set([_f for _f in used_resources['networks_wg'] if _f])
     networks = networks.union(networks_wg)
 
     return {
-        'networks': {ipaddress.IPNetwork(x) for x in networks},
+        'networks': {ipaddress.ip_network(x, strict=False) for x in networks},
         'interfaces': set(used_resources['interfaces'] or []),
         'ports': ports,
     }
@@ -125,9 +124,7 @@ def iter_servers_dict(page=None):
 def get_server_page_total():
     org_collection = mongo.get_collection('servers')
 
-    count = org_collection.find({}, {
-        '_id': True,
-    }).count()
+    count = org_collection.estimated_document_count()
 
     return int(math.floor(max(0, float(count - 1)) /
         settings.app.server_page_count))
@@ -188,17 +185,16 @@ def link_servers(server_id, link_server_id, use_local_address=False):
         hosts.update(hosts_set)
 
         routes_set = set()
-        for route in svr.get_routes():
+        for route in svr.get_routes(include_dns_routes=False):
             if route['network'] != '0.0.0.0/0':
                 routes_set.add(route['network'])
         if routes & routes_set:
             return SERVER_LINK_COMMON_ROUTE, SERVER_LINK_COMMON_ROUTE_MSG
         routes.update(routes_set)
 
-    tran = transaction.Transaction()
-    collection = tran.collection('servers')
+    collection = mongo.get_collection('servers')
 
-    collection.update({
+    collection.update_one({
         '_id': server_id,
         'links.server_id': {'$ne': link_server_id},
     }, {'$push': {
@@ -209,7 +205,7 @@ def link_servers(server_id, link_server_id, use_local_address=False):
         },
     }})
 
-    collection.update({
+    collection.update_one({
         '_id': link_server_id,
         'links.server_id': {'$ne': server_id},
     }, {'$addToSet': {
@@ -219,8 +215,6 @@ def link_servers(server_id, link_server_id, use_local_address=False):
             'use_local_address': use_local_address,
         },
     }})
-
-    tran.commit()
 
     return None, None
 
@@ -239,19 +233,21 @@ def unlink_servers(server_id, link_server_id):
         if doc['status'] == ONLINE:
             raise ServerLinkOnlineError('Server must be offline to unlink')
 
-    tran = transaction.Transaction()
-    collection = tran.collection('servers')
+    collection = mongo.get_collection('servers')
 
-    collection.update({
+    collection.update_one({
         '_id': server_id,
     }, {'$pull': {
         'links': {'server_id': link_server_id},
     }})
 
-    collection.update({
+    collection.update_one({
         '_id': link_server_id,
     }, {'$pull': {
         'links': {'server_id': server_id},
     }})
 
-    tran.commit()
+def has_server_sso():
+    return bool(Server.collection.count_documents({
+        'sso_auth': True,
+    }))

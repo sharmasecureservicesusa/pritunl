@@ -3,6 +3,7 @@ from pritunl.helpers import *
 from pritunl import logger
 from pritunl import server
 from pritunl import queue
+import time
 
 @queue.add_queue
 class QueueUnassignIpAddr(queue.Queue):
@@ -33,7 +34,7 @@ class QueueUnassignIpAddr(queue.Queue):
             )
             return
 
-        for _ in xrange(5):
+        for _ in range(5):
             if svr.network_lock:
                 time.sleep(2)
                 svr.load()

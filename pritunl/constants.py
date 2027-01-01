@@ -74,6 +74,8 @@ MONGO_ACTION_METHODS = {
     'upsert',
 }
 
+AWS_TOKEN_URL = 'http://169.254.169.254/latest/api/token'
+AWS_METADATA_BASE = 'http://169.254.169.254/latest/meta-data/'
 AWS_REGIONS = {
     'us-east-1',
     'us-east-2',
@@ -93,6 +95,7 @@ AWS_REGIONS = {
     'ap-northeast-2',
     'ap-southeast-1',
     'ap-southeast-2',
+    'ap-southeast-3',
     'ap-east-1',
     'ap-south-1',
     'sa-east-1',
@@ -103,8 +106,26 @@ DISABLED = 'disabled'
 
 NAME_SAFE_CHARS = {
     '-', '=', '_', '@', '.', ':', '/',
-    '!', '#', '$', '%', '&', '*', '+',
-    '?', '^', '`', '{', '|', '}', '~',
+    '!', '#', '$', '&', '*', '+',
+    '?', '^', '|', '~',
+}
+
+NAME_SAFE_CHARS2 = {
+    '-', '_',
+}
+
+PATH_SAFE_CHARS = {
+    '-', '_', '.', '/',
+}
+
+BASE64_SAFE_CHARS = {'+', '/', '='}
+
+INTERFACE_SAFE_CHARS = {
+    '-', '_', '.',
+}
+
+PEM_SAFE_CHARS = {
+    '+', '/', '=', '-', ' ', '\n',
 }
 
 VALID_CHARS = {
@@ -135,132 +156,6 @@ INVALID_NAMES = {
     'inactive',
     'error',
 }
-
-LETS_ENCRYPT_INTER = """
------BEGIN CERTIFICATE-----
-MIICxjCCAk2gAwIBAgIRALO93/inhFu86QOgQTWzSkUwCgYIKoZIzj0EAwMwTzEL
-MAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2VhcmNo
-IEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDIwHhcNMjAwOTA0MDAwMDAwWhcN
-MjUwOTE1MTYwMDAwWjAyMQswCQYDVQQGEwJVUzEWMBQGA1UEChMNTGV0J3MgRW5j
-cnlwdDELMAkGA1UEAxMCRTEwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAQkXC2iKv0c
-S6Zdl3MnMayyoGli72XoprDwrEuf/xwLcA/TmC9N/A8AmzfwdAVXMpcuBe8qQyWj
-+240JxP2T35p0wKZXuskR5LBJJvmsSGPwSSB/GjMH2m6WPUZIvd0xhajggEIMIIB
-BDAOBgNVHQ8BAf8EBAMCAYYwHQYDVR0lBBYwFAYIKwYBBQUHAwIGCCsGAQUFBwMB
-MBIGA1UdEwEB/wQIMAYBAf8CAQAwHQYDVR0OBBYEFFrz7Sv8NsI3eblSMOpUb89V
-yy6sMB8GA1UdIwQYMBaAFHxClq7eS0g7+pL4nozPbYupcjeVMDIGCCsGAQUFBwEB
-BCYwJDAiBggrBgEFBQcwAoYWaHR0cDovL3gyLmkubGVuY3Iub3JnLzAnBgNVHR8E
-IDAeMBygGqAYhhZodHRwOi8veDIuYy5sZW5jci5vcmcvMCIGA1UdIAQbMBkwCAYG
-Z4EMAQIBMA0GCysGAQQBgt8TAQEBMAoGCCqGSM49BAMDA2cAMGQCMHt01VITjWH+
-Dbo/AwCd89eYhNlXLr3pD5xcSAQh8suzYHKOl9YST8pE9kLJ03uGqQIwWrGxtO3q
-YJkgsTgDyj2gJrjubi1K9sZmHzOa25JK1fUpE8ZwYii6I4zPPS/Lgul/
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIIEZTCCA02gAwIBAgIQQAF1BIMUpMghjISpDBbN3zANBgkqhkiG9w0BAQsFADA/
-MSQwIgYDVQQKExtEaWdpdGFsIFNpZ25hdHVyZSBUcnVzdCBDby4xFzAVBgNVBAMT
-DkRTVCBSb290IENBIFgzMB4XDTIwMTAwNzE5MjE0MFoXDTIxMDkyOTE5MjE0MFow
-MjELMAkGA1UEBhMCVVMxFjAUBgNVBAoTDUxldCdzIEVuY3J5cHQxCzAJBgNVBAMT
-AlIzMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuwIVKMz2oJTTDxLs
-jVWSw/iC8ZmmekKIp10mqrUrucVMsa+Oa/l1yKPXD0eUFFU1V4yeqKI5GfWCPEKp
-Tm71O8Mu243AsFzzWTjn7c9p8FoLG77AlCQlh/o3cbMT5xys4Zvv2+Q7RVJFlqnB
-U840yFLuta7tj95gcOKlVKu2bQ6XpUA0ayvTvGbrZjR8+muLj1cpmfgwF126cm/7
-gcWt0oZYPRfH5wm78Sv3htzB2nFd1EbjzK0lwYi8YGd1ZrPxGPeiXOZT/zqItkel
-/xMY6pgJdz+dU/nPAeX1pnAXFK9jpP+Zs5Od3FOnBv5IhR2haa4ldbsTzFID9e1R
-oYvbFQIDAQABo4IBaDCCAWQwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8E
-BAMCAYYwSwYIKwYBBQUHAQEEPzA9MDsGCCsGAQUFBzAChi9odHRwOi8vYXBwcy5p
-ZGVudHJ1c3QuY29tL3Jvb3RzL2RzdHJvb3RjYXgzLnA3YzAfBgNVHSMEGDAWgBTE
-p7Gkeyxx+tvhS5B1/8QVYIWJEDBUBgNVHSAETTBLMAgGBmeBDAECATA/BgsrBgEE
-AYLfEwEBATAwMC4GCCsGAQUFBwIBFiJodHRwOi8vY3BzLnJvb3QteDEubGV0c2Vu
-Y3J5cHQub3JnMDwGA1UdHwQ1MDMwMaAvoC2GK2h0dHA6Ly9jcmwuaWRlbnRydXN0
-LmNvbS9EU1RST09UQ0FYM0NSTC5jcmwwHQYDVR0OBBYEFBQusxe3WFbLrlAJQOYf
-r52LFMLGMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjANBgkqhkiG9w0B
-AQsFAAOCAQEA2UzgyfWEiDcx27sT4rP8i2tiEmxYt0l+PAK3qB8oYevO4C5z70kH
-ejWEHx2taPDY/laBL21/WKZuNTYQHHPD5b1tXgHXbnL7KqC401dk5VvCadTQsvd8
-S8MXjohyc9z9/G2948kLjmE6Flh9dDYrVYA9x2O+hEPGOaEOa1eePynBgPayvUfL
-qjBstzLhWVQLGAkXXmNs+5ZnPBxzDJOLxhF2JIbeQAcH5H0tZrUlo5ZYyOqA7s9p
-O5b85o3AM/OJ+CktFBQtfvBhcJVd9wvlwPsk+uyOy2HI7mNxKKgsBTt375teA2Tw
-UdHkhVNcsAKX1H7GNNLOEADksd86wuoXvg==
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIIEZTCCA02gAwIBAgIQQAF1BIMlO+Rkt3exI9CKgjANBgkqhkiG9w0BAQsFADA/
-MSQwIgYDVQQKExtEaWdpdGFsIFNpZ25hdHVyZSBUcnVzdCBDby4xFzAVBgNVBAMT
-DkRTVCBSb290IENBIFgzMB4XDTIwMTAwNzE5MjE0NVoXDTIxMDkyOTE5MjE0NVow
-MjELMAkGA1UEBhMCVVMxFjAUBgNVBAoTDUxldCdzIEVuY3J5cHQxCzAJBgNVBAMT
-AlI0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsyjcdynT55G+87cK
-AMf78lULJSJjUzav6Qgg3w2vKD7NxqtXtp2kJRml0jJtSaYIuccvoZuTxSBAa4Qx
-IKKOMGAlYO/ZGok/H2lxstrqP3NBxJBvZv19nljYd8/NWXVEyaEKe58/Gw46Zm+2
-dc+Ly6+dwHDF/9KCCq9dzeLonIWUpOYANeh+TjmBxyGJYHfqHZbyi4N7R8RtMsBS
-fiMeRbVx7qPvF8IDqZOJ3fWf27rx2uB+l4dxgR4aglbkPnwYogjlFl+o+qjgSFFN
-GBSgDKPltsqztVUSa3LHWn87jPnn2dGOEk0zMwMq8RPhQjzCLllgLm3gB0czZd/S
-Z8pNhQIDAQABo4IBaDCCAWQwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8E
-BAMCAYYwSwYIKwYBBQUHAQEEPzA9MDsGCCsGAQUFBzAChi9odHRwOi8vYXBwcy5p
-ZGVudHJ1c3QuY29tL3Jvb3RzL2RzdHJvb3RjYXgzLnA3YzAfBgNVHSMEGDAWgBTE
-p7Gkeyxx+tvhS5B1/8QVYIWJEDBUBgNVHSAETTBLMAgGBmeBDAECATA/BgsrBgEE
-AYLfEwEBATAwMC4GCCsGAQUFBwIBFiJodHRwOi8vY3BzLnJvb3QteDEubGV0c2Vu
-Y3J5cHQub3JnMDwGA1UdHwQ1MDMwMaAvoC2GK2h0dHA6Ly9jcmwuaWRlbnRydXN0
-LmNvbS9EU1RST09UQ0FYM0NSTC5jcmwwHQYDVR0OBBYEFDadPuCxQPYnLHy/jZ0x
-ivZUpkYmMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjANBgkqhkiG9w0B
-AQsFAAOCAQEAN4CpgPmK2C5pq/RdV9gEdWcvPnPfT9ToucrAMTcn//wyWBWF2wG4
-hvPBQxxuqPECZsi4nLQ45VJpyC1NDd0GqGQIMqNdC4N4TLDtd7Yhy8v5JsfEMUbb
-6xW4sKeeeKy3afOkel60Xg1/7ndSmppiHqdh+TdJML1hptRgdxGiB8LMpHuW/oM8
-akfyt4TkBhA8+Wu8MM6dlJyJ7nHBVnEUFQ4Ni+GzNC/pQSL2+Y9Mq4HHIk2ZFy0W
-B8KsVwdeNrERPL+LjhhLde1Et0aL9nlv4CqwXHML2LPgk38j/WllbQ/8HRd2VpB+
-JW6Z8JNhcnuBwATHMCeJVCFapoZsPfQQ6Q==
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIIEkjCCA3qgAwIBAgIQCgFBQgAAAVOFc2oLheynCDANBgkqhkiG9w0BAQsFADA/
-MSQwIgYDVQQKExtEaWdpdGFsIFNpZ25hdHVyZSBUcnVzdCBDby4xFzAVBgNVBAMT
-DkRTVCBSb290IENBIFgzMB4XDTE2MDMxNzE2NDA0NloXDTIxMDMxNzE2NDA0Nlow
-SjELMAkGA1UEBhMCVVMxFjAUBgNVBAoTDUxldCdzIEVuY3J5cHQxIzAhBgNVBAMT
-GkxldCdzIEVuY3J5cHQgQXV0aG9yaXR5IFgzMIIBIjANBgkqhkiG9w0BAQEFAAOC
-AQ8AMIIBCgKCAQEAnNMM8FrlLke3cl03g7NoYzDq1zUmGSXhvb418XCSL7e4S0EF
-q6meNQhY7LEqxGiHC6PjdeTm86dicbp5gWAf15Gan/PQeGdxyGkOlZHP/uaZ6WA8
-SMx+yk13EiSdRxta67nsHjcAHJyse6cF6s5K671B5TaYucv9bTyWaN8jKkKQDIZ0
-Z8h/pZq4UmEUEz9l6YKHy9v6Dlb2honzhT+Xhq+w3Brvaw2VFn3EK6BlspkENnWA
-a6xK8xuQSXgvopZPKiAlKQTGdMDQMc2PMTiVFrqoM7hD8bEfwzB/onkxEz0tNvjj
-/PIzark5McWvxI0NHWQWM6r6hCm21AvA2H3DkwIDAQABo4IBfTCCAXkwEgYDVR0T
-AQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAYYwfwYIKwYBBQUHAQEEczBxMDIG
-CCsGAQUFBzABhiZodHRwOi8vaXNyZy50cnVzdGlkLm9jc3AuaWRlbnRydXN0LmNv
-bTA7BggrBgEFBQcwAoYvaHR0cDovL2FwcHMuaWRlbnRydXN0LmNvbS9yb290cy9k
-c3Ryb290Y2F4My5wN2MwHwYDVR0jBBgwFoAUxKexpHsscfrb4UuQdf/EFWCFiRAw
-VAYDVR0gBE0wSzAIBgZngQwBAgEwPwYLKwYBBAGC3xMBAQEwMDAuBggrBgEFBQcC
-ARYiaHR0cDovL2Nwcy5yb290LXgxLmxldHNlbmNyeXB0Lm9yZzA8BgNVHR8ENTAz
-MDGgL6AthitodHRwOi8vY3JsLmlkZW50cnVzdC5jb20vRFNUUk9PVENBWDNDUkwu
-Y3JsMB0GA1UdDgQWBBSoSmpjBH3duubRObemRWXv86jsoTANBgkqhkiG9w0BAQsF
-AAOCAQEA3TPXEfNjWDjdGBX7CVW+dla5cEilaUcne8IkCJLxWh9KEik3JHRRHGJo
-uM2VcGfl96S8TihRzZvoroed6ti6WqEBmtzw3Wodatg+VyOeph4EYpr/1wXKtx8/
-wApIvJSwtmVi4MFU5aMqrSDE6ea73Mj2tcMyo5jMd6jmeWUHK8so/joWUoHOUgwu
-X4Po1QYz+3dszkDqMp4fklxBwXRsW10KXzPMTZ+sOPAveyxindmjkW8lGy+QsRlG
-PfZ+G6Z6h7mjem0Y+iWlkYcV4PIWL1iwBi8saCbGS5jN2p8M+X+Q7UNKEkROb3N6
-KOqkqm57TH2H3eDJAkSnh6/DNFu0Qg==
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIIEkjCCA3qgAwIBAgIQCgFBQgAAAVOFc6bLEeMfizANBgkqhkiG9w0BAQsFADA/
-MSQwIgYDVQQKExtEaWdpdGFsIFNpZ25hdHVyZSBUcnVzdCBDby4xFzAVBgNVBAMT
-DkRTVCBSb290IENBIFgzMB4XDTE2MDMxNzE2NDEwMloXDTIxMDMxNzE2NDEwMlow
-SjELMAkGA1UEBhMCVVMxFjAUBgNVBAoTDUxldCdzIEVuY3J5cHQxIzAhBgNVBAMT
-GkxldCdzIEVuY3J5cHQgQXV0aG9yaXR5IFg0MIIBIjANBgkqhkiG9w0BAQEFAAOC
-AQ8AMIIBCgKCAQEA4SR0Qnu3kTHZc/84qtjORFy3OQrcRK4NvUW5lzdnr71QT1/T
-EFRr90HajmPmbVvA6ECpjEH80QOJ/2JhCWDWBwV4mpC9GmQ+T9zPdy+Ja8tnr0FN
-xY0AwGv+jYTctfKVMajo9pCgQ0qTdFyzPkNpS4kiR3RRPplkw80kAfmELyh3FyKn
-3cNsCExmLzd0xW+TjrBGNxZh0VCYyLAPT1hTfKz22i2WYVCtQ9wKpk+etVK5nI7v
-Tt9GszHcIPxpwqMgdT7sOBs2TmZm0t/1ZqSTL3umDpQ+YD1KSxxvurRNHDyRWG4v
-TcTacNvtATl2wEnn6TW1FAaQweWS4hD9a7m0hQIDAQABo4IBfTCCAXkwEgYDVR0T
-AQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAYYwfwYIKwYBBQUHAQEEczBxMDIG
-CCsGAQUFBzABhiZodHRwOi8vaXNyZy50cnVzdGlkLm9jc3AuaWRlbnRydXN0LmNv
-bTA7BggrBgEFBQcwAoYvaHR0cDovL2FwcHMuaWRlbnRydXN0LmNvbS9yb290cy9k
-c3Ryb290Y2F4My5wN2MwHwYDVR0jBBgwFoAUxKexpHsscfrb4UuQdf/EFWCFiRAw
-VAYDVR0gBE0wSzAIBgZngQwBAgEwPwYLKwYBBAGC3xMBAQEwMDAuBggrBgEFBQcC
-ARYiaHR0cDovL2Nwcy5yb290LXgxLmxldHNlbmNyeXB0Lm9yZzA8BgNVHR8ENTAz
-MDGgL6AthitodHRwOi8vY3JsLmlkZW50cnVzdC5jb20vRFNUUk9PVENBWDNDUkwu
-Y3JsMB0GA1UdDgQWBBTFsatOTLHNZDCTfsGEmQWr5gPiJTANBgkqhkiG9w0BAQsF
-AAOCAQEANlaeSdstfAtqFN3jdRZJFjx9X+Ob3PIDlekPYQ1OQ1Uw43rE1FUj7hUw
-g2MJKfs9b7M0WoQg7C20nJY/ajsg7pWhUG3J6rlkDTfVY9faeWi0qsPYXE6BpBDr
-5BrW/Xv8yT8U2BiEAmNggWq8dmFl82fghmLzHBM8X8NZ3ZwA1fGePA53AP5IoD+0
-ArpW8Ik1sSuQBjZ8oQLfN+G8OoY7MNRopyLyQQCNy4aWfE+xYnoVoa5+yr+aPiX0
-7YQrY/cKawAn7QB4PyF5//IKSAVs7mAuB68wbMdE3FKfOHfJ24W4z/bIJTrTY8Y5
-Sr4AUhtzf8oVDrHZYWRrP4joIcOu/Q==
------END CERTIFICATE-----
-"""
 
 RADIUS_DICTONARY = """ATTRIBUTE	User-Name					1	string
 ATTRIBUTE	User-Password				2	string
@@ -454,6 +349,33 @@ DEMO_ADMIN_AUDIT_EVENTS = [
     },
 ]
 
+DEMO_UNREGISTERED_DEVICES = [
+    {
+        "id": "591ac2693eff2141a2182bec",
+        "org_id": "59875e033eff21276da0f0b9",
+        "user_id": "59875e053eff21276da0f0f3",
+        "user_name": "user1@domain.com",
+        "name": "macbook",
+        "platform": "darwin",
+    },
+    {
+        "id": "591ac2693eff2141a2182bef",
+        "org_id": "59875e033eff21276da0f0b9",
+        "user_id": "61c2320bf8e0d6a61a08a168",
+        "user_name": "user2@domain.com",
+        "name": "windows-latop",
+        "platform": "win",
+    },
+    {
+        "id": "591ac2693eff2141a2182bf2",
+        "org_id": "59875e033eff21276da0f0b9",
+        "user_id": "61c4498ff43304a36562119c",
+        "user_name": "user3@domain.com",
+        "name": "linux-desktop",
+        "platform": "linux",
+    },
+]
+
 DEMO_LOGS = [
     '[us-east][2016-03-08 04:35:40,616][INFO] Starting server',
     '[us-west][2016-03-08 04:35:56,616][INFO] Starting server',
@@ -486,6 +408,8 @@ GROUP_LOCAL = 'local'
 DEFAULT_USERNAME = 'pritunl'
 DEFAULT_PASSWORD = 'pritunl'
 DEFAULT_CONF_PATH = '/etc/pritunl.conf'
+SYSTEMD_WEB_SERVICE = 'pritunl-web.service'
+SYSTEMD_WEB_ENV_PATH = '/var/lib/pritunl/pritunl_web_env'
 SUBSCRIPTION_UPDATE_RATE = 900
 SUB_RESPONSE_TIMEOUT = 10
 CLIENT_CONF_VER = 1
@@ -494,6 +418,10 @@ MONGO_MESSAGES_MAX = 2048
 MONGO_CONNECT_TIMEOUT = 15000
 MONGO_SOCKET_TIMEOUT = 30000
 AUTH_SIG_STRING_MAX_LEN = 10240
+WG_KEY_LEN = 32
+WG_PSK_INFO = b'pritunl-wg-psk-v1'
+KEM_BOX_INFO = b'pritunl-kem-box-v1'
+CONF_LINE_LEN = 64
 SOCKET_BUFFER = 1024
 SERVER_OUTPUT_DELAY = 1.5
 SERVER_EVENT_DELAY = 2
@@ -501,7 +429,7 @@ IP_REGEX = r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}'
 VALID_DH_PARAM_BITS = (1024, 1536, 2048, 3072, 4096)
 AUTH_SERVER = 'https://auth.pritunl.com'
 ONELOGIN_URL = 'https://api.onelogin.com'
-NTP_SERVER = 'ntp.ubuntu.com'
+JUMPCLOUD_URL = 'https://console.jumpcloud.com'
 STATIC_FILE_EXTENSIONS = {
     '.css',
     '.eot',
@@ -522,6 +450,7 @@ MOBILE_PLATFORMS = {
 }
 DESKTOP_PLATFORMS = {
     'linux',
+    'freebsd',
     'mac',
     'win',
     'chrome',
@@ -539,6 +468,7 @@ INDEX_ATTR_NAME = 'index.attr'
 SERIAL_NAME = 'serial'
 OVPN_CONF_NAME = 'openvpn.conf'
 WG_PRIVATE_KEY_NAME = 'wg_private.key'
+WG_PSK_NAME = 'wg_psk_%s.key'
 OVPN_CA_NAME = 'ca.crt'
 DH_PARAM_NAME = 'dh_param.pem'
 TLS_AUTH_NAME = 'tls_auth.key'
@@ -560,6 +490,7 @@ UPGRADE_NAME = 'upgrade.html'
 CONF_TEMP_EXT = '.tmp'
 LOG_ARCHIVE_NAME = 'pritunl_log'
 SHUT_DOWN = 'shut_down'
+USER_AGENT = 'Mozilla/5.0 (Python 3.12) Pritunl/1.32'
 
 CERT_CA = 'ca'
 CERT_SERVER = 'server'
@@ -596,9 +527,39 @@ SAML_OKTA_YUBICO_AUTH = 'saml_okta_yubico'
 SAML_ONELOGIN_AUTH = 'saml_onelogin'
 SAML_ONELOGIN_DUO_AUTH = 'saml_onelogin_duo'
 SAML_ONELOGIN_YUBICO_AUTH = 'saml_onelogin_yubico'
+SAML_JUMPCLOUD_AUTH = 'saml_jumpcloud'
+SAML_JUMPCLOUD_DUO_AUTH = 'saml_jumpcloud_duo'
+SAML_JUMPCLOUD_YUBICO_AUTH = 'saml_jumpcloud_yubico'
 RADIUS_AUTH = 'radius'
 RADIUS_DUO_AUTH = 'radius_duo'
 PLUGIN_AUTH = 'plugin'
+
+SAML_SSO = 'saml'
+GOOGLE_SSO = 'google'
+AZURE_SSO = 'azure'
+AUTHZERO_SSO = 'authzero'
+SLACK_SSO = 'slack'
+OKTA_SSO = 'okta'
+ONELOGIN_SSO = 'onelogin'
+JUMPCLOUD_SSO = 'jumpcloud'
+RADIUS_SSO = 'radius'
+PLUGIN_SSO = 'plugin'
+
+DUO_PASSCODE = 'duo_passcode'
+OKTA_PASSCODE = 'okta_passcode'
+ONELOGIN_PASSCODE = 'onelogin_passcode'
+YUBICO_PASSCODE = 'yubico'
+OTP_PASSCODE = 'otp'
+
+DUO_PUSH = 'duo_push'
+OKTA_PUSH = 'okta_push'
+ONELOGIN_PUSH = 'onelogin_push'
+
+KEY_REQUEST_AUTH = 'key_request'
+
+PIN = 'pin'
+
+BYPASS_SECONDARY = 'bypass_secondary'
 
 AUTH_TYPES = {
     LOCAL_AUTH,
@@ -625,6 +586,9 @@ AUTH_TYPES = {
     SAML_ONELOGIN_AUTH,
     SAML_ONELOGIN_DUO_AUTH,
     SAML_ONELOGIN_YUBICO_AUTH,
+    SAML_JUMPCLOUD_AUTH,
+    SAML_JUMPCLOUD_DUO_AUTH,
+    SAML_JUMPCLOUD_YUBICO_AUTH,
     RADIUS_AUTH,
     RADIUS_DUO_AUTH,
     PLUGIN_AUTH,
@@ -635,6 +599,7 @@ ADMINS_UPDATED = 'administrators_updated'
 ORGS_UPDATED = 'organizations_updated'
 USERS_UPDATED = 'users_updated'
 LINKS_UPDATED = 'links_updated'
+DEVICES_UPDATED = 'devices_updated'
 LOG_UPDATED = 'log_updated'
 SYSTEM_LOG_UPDATED = 'system_log_updated'
 HOSTS_UPDATED = 'hosts_updated'
@@ -713,7 +678,7 @@ serial = %s
 new_certs_dir = %s
 certificate = %s
 private_key = %s
-default_days = 7300
+default_days = %d
 default_crl_days = 365
 default_md = %s
 policy = ca_policy
@@ -755,6 +720,9 @@ DEMO_BLOCKED_MSG = 'Not available in demo.'
 
 AUTH_INVALID = 'auth_invalid'
 AUTH_INVALID_MSG = 'Authentication credentials are not valid.'
+
+AUTH_INVALID_USERNAME = 'auth_invalid_username'
+AUTH_INVALID_USERNAME_MSG = 'Authentication username is not valid.'
 
 AUTH_DISABLED = 'auth_disabled'
 AUTH_DISABLED_MSG = 'Authentication credentials are disabled.'
@@ -873,6 +841,14 @@ YUBIKEY_BYPASS_SECONDARY = 'yubikey_bypass_secondary'
 YUBIKEY_BYPASS_SECONDARY_MSG = 'Cannot set YubiKey with secondary ' + \
     'authentication bypass enabled.'
 
+SSO_USERNAME_MISMATCH = 'username_mismatch'
+SSO_USERNAME_MISMATCH_MSG = 'Single sign-on username changed, profile ' \
+    'must be deleted and imported again.'
+
+SSO_ORGANIZATION_MISMATCH = 'organization_mismatch'
+SSO_ORGANIZATION_MISMATCH_MSG = 'Single sign-on organization changed, ' \
+    'profile must be deleted and imported again.'
+
 NETWORK_IN_USE = 'network_in_use'
 NETWORK_IN_USE_MSG = 'Network address is already in use.'
 
@@ -881,6 +857,18 @@ NETWORK_WG_IN_USE_MSG = 'Network WG address is already in use.'
 
 PORT_PROTOCOL_IN_USE = 'port_protocol_in_use'
 PORT_PROTOCOL_IN_USE_MSG = 'Port and protocol is already in use.'
+
+BYPASS_SSO_DEVICE_AUTH = 'bypass_sso_device_auth'
+BYPASS_SSO_DEVICE_AUTH_MSG = 'Bypass single sign-on requires ' \
+    'device authentication.'
+
+PING_INTERVAL_TOO_HIGH = 'ping_interval_too_high'
+PING_INTERVAL_TOO_HIGH_MSG = 'Ping interval must be at ' \
+    'least 5 seconds shorter than ping timeout.'
+
+PING_INTERVAL_WG_TOO_HIGH = 'ping_interval_wg_too_high'
+PING_INTERVAL_WG_TOO_HIGH_MSG = 'WireGuard ping interval must be at ' \
+    'least 5 seconds shorter than WireGuard ping timeout.'
 
 PORT_WG_IN_USE = 'port_wg_protocol_in_use'
 PORT_WG_IN_USE_MSG = 'WG Port is already in use.'
@@ -1019,6 +1007,9 @@ DUO_USER_INVALID_MSG = 'Username is invalid.'
 SSO_ORG_NULL = 'sso_org_null'
 SSO_ORG_NULL_MSG = 'The SSO organization must be set.'
 
+SSO_URL_MISSING = 'sso_url_missing'
+SSO_URL_MISSING_MSG = 'Missing required single sign-on domain.'
+
 NO_ADMINS_ENABLED = 'no_admins_enabled'
 NO_ADMINS_ENABLED_MSG = 'At least one super administrator must be enabled.'
 
@@ -1031,68 +1022,87 @@ NO_ADMINS_MSG = 'At least one super administrator must exist.'
 ADMIN_USERNAME_EXISTS = 'admin_username_exists'
 ADMIN_USERNAME_EXISTS_MSG = 'Administrator username already exists.'
 
+ADMIN_INVALID_OTP = 'admin_invalid_otp'
+ADMIN_INVALID_OTP_MSG = 'Cannot enable both local and authenticator ' + \
+    'two-factor authentication.'
+
 REQUIRES_SUPER_USER = 'requires_super_user'
 REQUIRES_SUPER_USER_MSG = 'This administrator action can only be ' + \
     'performed by a super user.'
 
-CANNOT_DISABLE_AUTIDING = 'cannot_disable_autiding'
-CANNOT_DISABLE_AUTIDING_MSG = 'Auditing cannot be disabled from web console.'
+CANNOT_DISABLE_AUDITING = 'cannot_disable_auditing'
+CANNOT_DISABLE_AUDITING_MSG = 'Auditing cannot be disabled from web console.'
 
-RANDOM_ONE = (
-    'snowy',
-    'restless',
-    'calm',
-    'ancient',
-    'summer',
-    'evening',
-    'guarded',
-    'lively',
-    'thawing',
-    'autumn',
-    'thriving',
-    'patient',
-    'winter',
-)
-RANDOM_TWO = (
-    'waterfall',
-    'meadow',
-    'skies',
-    'waves',
-    'fields',
-    'stars',
-    'dreams',
-    'refuge',
-    'forest',
-    'plains',
-    'waters',
-    'plateau',
-    'thunder',
+DEVICE_NOT_FOUND = 'device_not_found'
+DEVICE_NOT_FOUND_MSG = 'Device not found.'
+
+DEVICE_REGISTRATION_KEY_INVALID = 'device_registration_key_invalid'
+DEVICE_REGISTRATION_KEY_INVALID_MSG = 'Device registration key is invalid.'
+
+DEVICE_REGISTRATION_LIMIT = 'device_registration_limit'
+DEVICE_REGISTRATION_LIMIT_MSG = 'Too many invalid device registration ' \
+    'attempts, device removed.'
+
+RANDOM_ELEM = (
+    'copper',
+    'argon',
+    'xenon',
+    'radon',
+    'cobalt',
+    'nickel',
+    'carbon',
+    'helium',
+    'nitrogen',
+    'radium',
+    'lithium',
+    'silicon',
 )
 
 CIPHERS = {
     'none': 'cipher none',
-    'bf128': 'cipher BF-CBC',
-    'bf256': 'cipher BF-CBC\nkeysize 256',
-    'aes128': 'cipher AES-128-CBC',
-    'aes192': 'cipher AES-192-CBC',
-    'aes256': 'cipher AES-256-CBC',
+    'bf128': 'cipher AES-128-CBC\ndata-ciphers AES-128-GCM:AES-128-CBC',
+    'bf256': 'cipher AES-256-CBC\ndata-ciphers AES-256-GCM:AES-256-CBC',
+    'aes128': 'cipher AES-128-CBC\ndata-ciphers AES-128-GCM:AES-128-CBC',
+    'aes192': 'cipher AES-256-CBC\ndata-ciphers AES-256-GCM:AES-256-CBC',
+    'aes256': 'cipher AES-256-CBC\ndata-ciphers AES-256-GCM:AES-256-CBC',
+    'chacha20poly1205': 'cipher CHACHA20-POLY1305\ndata-ciphers CHACHA20-POLY1305',
+}
+CIPHERS_DCO = {
+    'none': 'cipher none',
+    'bf128': 'cipher AES-128-GCM\ndata-ciphers AES-128-GCM',
+    'bf256': 'cipher AES-256-GCM\ndata-ciphers AES-256-GCM',
+    'aes128': 'cipher AES-128-GCM\ndata-ciphers AES-128-GCM',
+    'aes192': 'cipher AES-256-GCM\ndata-ciphers AES-256-GCM',
+    'aes256': 'cipher AES-256-GCM\ndata-ciphers AES-256-GCM',
+    'chacha20poly1205': 'cipher CHACHA20-POLY1305\ndata-ciphers CHACHA20-POLY1305',
 }
 
 SERVER_CIPHERS_OLD = {
     'none': 'cipher none',
-    'bf128': 'cipher BF-CBC',
-    'bf256': 'cipher BF-CBC\nkeysize 256',
+    'bf128': 'cipher AES-128-CBC',
+    'bf256': 'cipher AES-256-CBC',
     'aes128': 'cipher AES-128-CBC',
-    'aes192': 'cipher AES-192-CBC',
+    'aes192': 'cipher AES-256-CBC',
     'aes256': 'cipher AES-256-CBC',
+    'chacha20poly1205': 'cipher CHACHA20-POLY1305',
 }
 SERVER_CIPHERS = {
-    'none': 'cipher none',
-    'bf128': 'cipher BF-CBC',
-    'bf256': 'cipher BF-CBC\nkeysize 256',
+    'none': 'cipher none\nncp-disable',
+    'bf128': 'cipher AES-128-CBC\nncp-ciphers AES-128-GCM:AES-128-CBC',
+    'bf256': 'cipher AES-256-CBC\nncp-ciphers AES-256-GCM:AES-256-CBC',
     'aes128': 'cipher AES-128-CBC\nncp-ciphers AES-128-GCM:AES-128-CBC',
-    'aes192': 'cipher AES-192-CBC\nncp-ciphers AES-192-GCM:AES-192-CBC',
+    'aes192': 'cipher AES-256-CBC\nncp-ciphers AES-256-GCM:AES-256-CBC',
     'aes256': 'cipher AES-256-CBC\nncp-ciphers AES-256-GCM:AES-256-CBC',
+    'chacha20poly1205': 'cipher CHACHA20-POLY1305\nncp-ciphers CHACHA20-POLY1305',
+}
+SERVER_CIPHERS_DCO = {
+    'none': 'cipher none\nncp-disable',
+    'bf128': 'cipher AES-128-GCM',
+    'bf256': 'cipher AES-256-GCM',
+    'aes128': 'cipher AES-128-GCM',
+    'aes192': 'cipher AES-256-GCM',
+    'aes256': 'cipher AES-256-GCM',
+    'chacha20poly1205': 'cipher CHACHA20-POLY1305',
 }
 
 HASHES = {
@@ -1105,16 +1115,11 @@ HASHES = {
 
 ONC_CIPHERS = {
     'none': 'none',
-    'bf128': 'BF-CBC',
-    'bf256': 'BF-CBC',
+    'bf128': 'AES-128-CBC',
+    'bf256': 'AES-256-CBC',
     'aes128': 'AES-128-CBC',
-    'aes192': 'AES-192-CBC',
+    'aes192': 'AES-256-CBC',
     'aes256': 'AES-256-CBC',
-}
-
-JUMBO_FRAMES = {
-    False: '',
-    True: 'tun-mtu 9000\nfragment 0\nmssfix 0\n',
 }
 
 OVPN_INLINE_SERVER_CONF_OLD = """\
@@ -1126,11 +1131,10 @@ management %s unix
 management-client-auth
 auth-user-pass-optional
 topology subnet
+tls-version-min 1.2
 max-clients %s
 ping %s
 ping-restart %s
-push "ping %s"
-push "ping-restart %s"
 persist-tun
 %s
 auth %s
@@ -1140,7 +1144,6 @@ sndbuf 393216
 rcvbuf 393216
 reneg-sec 2592000
 hash-size 1024 1024
-max-routes-per-client 1000
 txqueuelen 1000
 verb %s
 mute %s
@@ -1148,6 +1151,7 @@ mute %s
 
 OVPN_INLINE_SERVER_CONF = """\
 ignore-unknown-option ncp-ciphers
+ignore-unknown-option ncp-disable
 port %s
 proto %s
 dev %s
@@ -1156,11 +1160,10 @@ management %s unix
 management-client-auth
 auth-user-pass-optional
 topology subnet
+tls-version-min 1.2
 max-clients %s
 ping %s
 ping-restart %s
-push "ping %s"
-push "ping-restart %s"
 persist-tun
 %s
 auth %s
@@ -1170,7 +1173,6 @@ sndbuf 393216
 rcvbuf 393216
 reneg-sec 2592000
 hash-size 1024 1024
-max-routes-per-client 1000
 txqueuelen 1000
 verb %s
 mute %s
@@ -1178,6 +1180,7 @@ mute %s
 
 OVPN_INLINE_CLIENT_CONF = """\
 %s
+ignore-unknown-option data-ciphers
 setenv UV_ID %s
 setenv UV_NAME %s
 client
@@ -1188,8 +1191,8 @@ nobind
 persist-tun
 %s
 auth %s
-verb 2
-mute 3
+verb 4
+mute 4
 push-peer-info
 ping %s
 ping-restart %s
@@ -1198,7 +1201,6 @@ server-poll-timeout %s
 reneg-sec 2592000
 sndbuf 393216
 rcvbuf 393216
-max-routes 1000
 remote-cert-tls server
 """
 
@@ -1228,7 +1230,7 @@ OVPN_ONC_NET_CONF = """\
           "Cipher": "%s",
           "ClientCertType": "Ref",
           "ClientCertRef": "%s",
-          "CompLZO": "%s",%s
+          "CompLZO": "false",%s
           "Port": %s,
           "Proto": "%s",
           "PushPeerInfo": true,
@@ -1278,9 +1280,10 @@ OVPN_ONC_CLIENT_CERT = """\
     }"""
 
 OVPN_INLINE_LINK_CONF = """\
-client
+ignore-unknown-option data-ciphers
 setenv UV_ID %s
 setenv UV_NAME %s
+client
 dev %s
 dev-type %s
 %s
@@ -1298,7 +1301,6 @@ server-poll-timeout %s
 reneg-sec 2592000
 sndbuf 393216
 rcvbuf 393216
-max-routes 1000
 remote-cert-tls server
 """
 
@@ -1387,3 +1389,19 @@ URI Profile Link: <a href="{uri_link}">{uri_link}</a></p>
   </div>
   <meta itemprop="description" content="View Pritunl profile and configuration information"></meta>
 </div>"""
+
+ROBOTS = """User-agent: *
+Disallow: /
+"""
+
+WEB_SYSTEMD_ENV_TEMPLATE = """REVERSE_PROXY_HEADER=%s
+REVERSE_PROXY_PROTO_HEADER=%s
+REDIRECT_SERVER=%s
+BIND_HOST=%s
+BIND_PORT=%s
+INTERNAL_ADDRESS=%s
+SSL_CERT=%s
+SSL_KEY=%s
+WEB_STRICT=%s
+WEB_SECRET=%s
+"""

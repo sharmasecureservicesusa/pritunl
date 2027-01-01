@@ -49,11 +49,14 @@ define([
       'mousedown .link-conf-host': 'onHostConf',
       'mousedown .link-ubnt-conf-host': 'onHostUbntConf',
       'mousedown .host-name': 'onModifyHost',
+      'mousedown .link-settings-host': 'onModifyHost',
       'mousedown .location-settings': 'onSettings',
+      'mousedown .link-location-settings': 'onSettings',
       'mousedown .location-del': 'onDelete'
     },
     render: function() {
       this.$el.html(this.template(this.model.toJSON()));
+      this.$('[data-toggle="tooltip"]').tooltip();
       return this;
     },
     update: function() {

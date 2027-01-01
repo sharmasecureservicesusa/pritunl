@@ -11,13 +11,13 @@ from pritunl import app
 from pritunl import auth
 from pritunl import mongo
 from pritunl import messenger
-from pritunl import ipaddress
 from pritunl import callqueue
 from pritunl import journal
 
 import flask
 import time
 import threading
+import ipaddress
 
 _users_background = False
 _users_background_lock = threading.Lock()
@@ -44,6 +44,7 @@ def user_get(org_id, user_id=None, page=None):
     page = flask.request.args.get('page', page)
     page = int(page) if page else page
     search = flask.request.args.get('search', None)
+    sort_last_active = flask.request.args.get('last_active', None)
     limit = int(flask.request.args.get('limit', settings.user.page_count))
     otp_auth = False
     dns_mapping = False
@@ -74,6 +75,7 @@ def user_get(org_id, user_id=None, page=None):
         'name',
         'email',
         'groups',
+        'last_active',
         'pin',
         'type',
         'auth_type',
@@ -86,6 +88,7 @@ def user_get(org_id, user_id=None, page=None):
         'dns_servers',
         'dns_suffix',
         'port_forwarding',
+        'devices',
     )
 
     if user_id:
@@ -96,7 +99,8 @@ def user_get(org_id, user_id=None, page=None):
         query = [usr]
     else:
         query = org.iter_users(page=page, search=search,
-            search_limit=limit, fields=fields)
+            search_limit=limit, fields=fields,
+            sort_last_active=sort_last_active == 'true')
 
     for usr in query:
         users_id.append(usr.id)
@@ -106,15 +110,13 @@ def user_get(org_id, user_id=None, page=None):
         user_dict['audit'] = settings.app.auditing == ALL
         user_dict['status'] = False
         user_dict['sso'] = settings.app.sso
-
-        if otp_auth and not usr.has_duo_passcode and not usr.has_yubikey:
-            user_dict['otp_auth'] = True
-        else:
-            user_dict['otp_auth'] = False
+        user_dict['auth_modes'] = usr.get_auth_modes(otp_auth)
 
         if dns_mapping:
             user_dict['dns_mapping'] = ('%s.%s.vpn' % (
-                str(usr.name).split('@')[0], org.name)).lower()
+                str(usr.name).split('@')[0].replace('.', '-'),
+                org.name.replace('.', '-'),
+            )).lower()
         else:
             user_dict['dns_mapping'] = None
         user_dict['network_links'] = []
@@ -245,11 +247,8 @@ def _create_user(users, org, user_data, remote_addr, pool):
     if auth_type not in AUTH_TYPES:
         auth_type = LOCAL_AUTH
 
-    if auth_type == YUBICO_AUTH:
-        yubico_id = user_data.get('yubico_id')
-        yubico_id = yubico_id[:12] if yubico_id else None
-    else:
-        yubico_id = None
+    yubico_id = user_data.get('yubico_id')
+    yubico_id = yubico_id[:12] if yubico_id else None
 
     groups = user_data.get('groups') or []
     for i, group in enumerate(groups):
@@ -295,7 +294,7 @@ def _create_user(users, org, user_data, remote_addr, pool):
         email=email, auth_type=auth_type, yubico_id=yubico_id, groups=groups,
         pin=pin, disabled=disabled, bypass_secondary=bypass_secondary,
         client_to_client=client_to_client, mac_addresses=mac_addresses,
-        dns_servers=dns_servers,dns_suffix=dns_suffix,
+        dns_servers=dns_servers, dns_suffix=dns_suffix,
         port_forwarding=port_forwarding)
     user.audit_event('user_created',
         'User created from web console',
@@ -391,6 +390,7 @@ def user_post(org_id):
             }, 429)
 
         thread = threading.Thread(
+            name="CreateUsers",
             target=_create_users,
             args=(org_id, users_data, remote_addr, True),
         )
@@ -462,7 +462,7 @@ def user_put(org_id, user_id):
                 reset_user_cache = True
             user.auth_type = auth_type
 
-    if 'yubico_id' in flask.request.json and user.auth_type == YUBICO_AUTH:
+    if 'yubico_id' in flask.request.json:
         yubico_id = utils.filter_str(flask.request.json['yubico_id']) or None
         yubico_id = yubico_id[:12] if yubico_id else None
         if yubico_id != user.yubico_id:
@@ -542,7 +542,7 @@ def user_put(org_id, user_id):
 
         for network_link in flask.request.json['network_links'] or []:
             try:
-                network_link = str(ipaddress.IPNetwork(network_link))
+                network_link = str(ipaddress.ip_network(network_link))
             except (ipaddress.AddressValueError, ValueError):
                 return _network_link_invalid()
             network_links_new.add(network_link)
@@ -794,7 +794,12 @@ def user_otp_secret_put(org_id, user_id):
 
     user.generate_otp_secret()
     user.commit()
+
+    user.clear_auth_cache()
+    user.disconnect()
+
     event.Event(type=USERS_UPDATED, resource_id=org.id)
+
     return utils.jsonify(user.dict())
 
 @app.app.route('/user/<org_id>/<user_id>/audit', methods=['GET'])
@@ -812,3 +817,103 @@ def user_audit_get(org_id, user_id):
     if settings.app.demo_mode:
         utils.demo_set_cache(resp)
     return utils.jsonify(resp)
+
+@app.app.route('/user/<org_id>/<user_id>/device/<device_id>',
+    methods=['PUT'])
+@auth.session_auth
+def user_device_put(org_id, user_id, device_id):
+    if settings.app.demo_mode:
+        return utils.demo_blocked()
+
+    org = organization.get_by_id(org_id)
+    usr = org.get_user(user_id)
+    remote_addr = utils.get_remote_addr()
+    reg_key = flask.request.json.get('reg_key')
+
+    try:
+        usr.device_register(device_id, reg_key)
+
+        journal.entry(
+            journal.USER_DEVICE_REGISTER_SUCCESS,
+            usr.journal_data,
+            device_id=device_id,
+            remote_address=remote_addr,
+            event_long='User device registered',
+        )
+    except DeviceNotFound:
+        return utils.jsonify({
+            'error': DEVICE_NOT_FOUND,
+            'error_msg': DEVICE_NOT_FOUND_MSG,
+        }, 400)
+    except DeviceRegistrationLimit:
+        event.Event(type=USERS_UPDATED, resource_id=org.id)
+        event.Event(type=DEVICES_UPDATED, resource_id=org.id)
+
+        journal.entry(
+            journal.USER_DEVICE_REGISTER_FAILURE,
+            usr.journal_data,
+            device_id=device_id,
+            remote_address=remote_addr,
+            event_long='User device register failed, device limit',
+        )
+
+        return utils.jsonify({
+            'error': DEVICE_REGISTRATION_LIMIT,
+            'error_msg': DEVICE_REGISTRATION_LIMIT_MSG,
+        }, 400)
+    except DeviceRegistrationInvalid:
+        event.Event(type=USERS_UPDATED, resource_id=org.id)
+        event.Event(type=DEVICES_UPDATED, resource_id=org.id)
+
+        journal.entry(
+            journal.USER_DEVICE_REGISTER_FAILURE,
+            usr.journal_data,
+            device_id=device_id,
+            remote_address=remote_addr,
+            event_long='User device register failed, invalid code',
+        )
+
+        return utils.jsonify({
+            'error': DEVICE_REGISTRATION_KEY_INVALID,
+            'error_msg': DEVICE_REGISTRATION_KEY_INVALID_MSG,
+        }, 400)
+
+    event.Event(type=USERS_UPDATED, resource_id=org.id)
+    event.Event(type=DEVICES_UPDATED, resource_id=org.id)
+
+    return utils.jsonify({})
+
+@app.app.route('/user/<org_id>/<user_id>/device/<device_id>',
+    methods=['DELETE'])
+@auth.session_auth
+def user_device_delete(org_id, user_id, device_id):
+    if settings.app.demo_mode:
+        return utils.demo_blocked()
+
+    org = organization.get_by_id(org_id)
+    usr = org.get_user(user_id)
+    remote_addr = utils.get_remote_addr()
+
+    try:
+        usr.device_remove(device_id)
+    except DeviceNotFound:
+        return utils.jsonify({
+            'error': DEVICE_NOT_FOUND,
+            'error_msg': DEVICE_NOT_FOUND_MSG,
+        }, 400)
+
+    journal.entry(
+        journal.USER_DEVICE_DELETE,
+        usr.journal_data,
+        device_id=device_id,
+        remote_address=remote_addr,
+        event_long='User device removed',
+    )
+
+    usr.clear_auth_cache()
+    usr.disconnect()
+
+    event.Event(type=USERS_UPDATED, resource_id=org.id)
+    event.Event(type=DEVICES_UPDATED, resource_id=org.id)
+
+    return utils.jsonify({})
